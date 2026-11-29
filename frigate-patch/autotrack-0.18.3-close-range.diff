@@ -6,7 +6,7 @@
  
 +# ---------------------------------------------------------------------------
 +# CLOSE-RANGE START (community patch, Frigate 0.18.3 only): close-range PTZ tracking
-+# for front_door (Tapo C500 behind onvif-fov-proxy). Re-check on any upgrade.
++# for a Tapo C500 behind ptz4frigate. Re-check on any upgrade.
 +# Near targets (tall boxes) get: an aim point near the head instead of the box
 +# centre, a bounded velocity lead, a maximum move toward a side edge the box is
 +# clipped by, a larger dead band (every move costs ~2 s of blind time), a

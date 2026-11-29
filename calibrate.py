@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Auto-calibration for onvif-fov-proxy.
+"""Auto-calibration for ptz4frigate.
 
 Moves an ONVIF PTZ camera in small, capped steps, measures how far the picture
 really moved (ORB features + RANSAC homography, phase correlation only as a
@@ -1340,7 +1340,7 @@ def _pct(v):
 
 # --------------------------------------------------------------------------- CLI
 def parse_args(argv=None):
-    ap = argparse.ArgumentParser(description='Measure an ONVIF PTZ camera and write calibration for onvif-fov-proxy.')
+    ap = argparse.ArgumentParser(description='Measure an ONVIF PTZ camera and write calibration for ptz4frigate.')
     ap.add_argument('--onvif-url', required=True, help='camera ONVIF service URL (e.g. http://192.0.2.10:2020/onvif/service)')
     ap.add_argument('--user', required=True)
     ap.add_argument('--password-env', default='CAMERA_PASSWORD', help='environment variable holding the camera password')

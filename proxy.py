@@ -27,7 +27,7 @@ WSSE = 'http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secex
 WSU = 'http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd'
 TT = 'http://www.onvif.org/ver10/schema'
 PTZ = 'http://www.onvif.org/ver20/ptz/wsdl'
-EXT = 'urn:onvif-fov-proxy:capabilities'
+EXT = 'urn:ptz4frigate:capabilities'
 FOV = 'http://www.onvif.org/ver10/tptz/PanTiltSpaces/TranslationSpaceFov'
 GENERIC = 'http://www.onvif.org/ver10/tptz/PanTiltSpaces/TranslationGenericSpace'
 DIGEST = 'http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest'
@@ -936,7 +936,7 @@ def main():
     cfg = json.loads(Path(os.environ.get('CONFIG_FILE', '/app/config.json')).read_text())
     server = BoundedServer(('0.0.0.0', int(os.environ.get('PORT', '8899'))), Handler)
     server.proxy = Proxy(cfg, os.environ['CAMERA_URL'], os.environ['PUBLIC_URL'], os.environ['CAMERA_USER'], os.environ['CAMERA_PASSWORD'], os.environ['PROXY_USER'], os.environ['PROXY_PASSWORD'], os.environ.get('AUTH_LATCH_FILE', '/state/auth-failed'))
-    logging.info('onvif-fov-proxy started read_only=%s', server.proxy.read_only)
+    logging.info('ptz4frigate started read_only=%s', server.proxy.read_only)
     server.serve_forever()
 
 if __name__ == '__main__':

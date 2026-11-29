@@ -1,7 +1,7 @@
 services:
-  onvif-fov-proxy:
+  ptz4frigate:
     build: .
-    container_name: onvif-fov-proxy
+    container_name: ptz4frigate
     network_mode: host
     restart: unless-stopped
     environment:

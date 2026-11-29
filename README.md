@@ -1,12 +1,20 @@
-# onvif-fov-proxy
+# ptz4frigate
+
+**Make Tapo PTZ cameras (and other cameras with the same limitation) work with Frigate
+autotracking.**
 
 Frigate NVR can only autotrack with a PTZ camera that supports ONVIF
-`RelativePanTiltTranslationSpace` of type `TranslationSpaceFov`. Many inexpensive PTZ cameras
-(for example the Tapo C500) offer only the generic relative space, so Frigate cannot drive them.
-`onvif-fov-proxy` is an ONVIF SOAP proxy that sits between Frigate and the camera: it advertises
+`RelativePanTiltTranslationSpace` of type `TranslationSpaceFov`. Many inexpensive PTZ cameras,
+including TP-Link Tapo models such as the C500, offer only the generic relative space, so Frigate
+reports "FOV relative movement not supported" and disables autotracking for them.
+`ptz4frigate` is an ONVIF SOAP proxy that sits between Frigate and the camera: it advertises
 `TranslationSpaceFov`, converts Frigate's FOV RelativeMoves into generic moves through calibrated
 tables, emulates `MoveStatus` (which these cameras report as UNKNOWN), and passes every other call
-through. The proxy uses only the Python standard library.
+through. Point Frigate's `onvif` host and port at the proxy instead of the camera, calibrate once,
+and autotracking works. The proxy uses only the Python standard library.
+
+> Not affiliated with or endorsed by the Frigate project or TP-Link. Frigate and Tapo are
+> trademarks of their respective owners.
 
 Frigate FOV unit: 1.0 = shift the view by half a frame.
 
