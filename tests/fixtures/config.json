@@ -1,0 +1,24 @@
+{
+ "read_only": true,
+ "calibration": {
+  "pan": {
+   "k": 1.0,
+   "deadband": 0.0,
+   "minimum_step": 0.0,
+   "table": []
+  },
+  "tilt": {
+   "k": 1.0,
+   "deadband": 0.0,
+   "minimum_step": 0.0,
+   "table": []
+  }
+ },
+ "move_status": {
+  "emulate": false,
+  "base_seconds": 0.15,
+  "pan_seconds_per_unit": 2.0,
+  "tilt_seconds_per_unit": 2.0,
+  "other_move_seconds": 3.0
+ }
+}

@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.env
+state/
+/config.json
+.idea/
+.vscode/
+/*_report.json
+/*_report.md
+calibration_fragment.json

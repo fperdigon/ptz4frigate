@@ -1,0 +1,321 @@
+--- autotrack_orig.py	2026-11-29 15:58:21.657386243 +0000
++++ autotrack.py	2026-11-29 16:07:38.800691918 +0000
+@@ -41,6 +41,34 @@
+ 
+ logger = logging.getLogger(__name__)
+ 
++# ---------------------------------------------------------------------------
++# CLOSE-RANGE START (community patch, Frigate 0.18.3 only): close-range PTZ tracking
++# for front_door (Tapo C500 behind onvif-fov-proxy). Re-check on any upgrade.
++# Near targets (tall boxes) get: an aim point near the head instead of the box
++# centre, a bounded velocity lead, a maximum move toward a side edge the box is
++# clipped by, a larger dead band (every move costs ~2 s of blind time), a
++# switch to a new tracker ID when the tracked one goes stale, and one chase
++# move when the target is lost at a side edge. Small/far targets (box height
++# <= CR_NEAR_MIN_HEIGHT of the frame) keep the upstream behaviour exactly.
++CR_NEAR_MIN_HEIGHT = 0.40  # box height / frame height where near handling starts
++CR_NEAR_FULL_HEIGHT = 0.70  # ... and where it is fully applied
++CR_EDGE = 0.015  # box this close to a side/top edge counts as clipped
++CR_HEAD_MARGIN = 0.15  # keep the box top this far (frame fraction) below the top edge
++CR_HEAD_CUT_AIM = 0.35  # aim y (frame fraction) when the box top is clipped: tilt up 0.3
++CR_HEAD_CUT_MAX_STEPS = 2  # consecutive tilt-ups for a clipped head (tilt limit guard)
++CR_MOVE_MIN_FAR = 0.07  # smallest pan/tilt command (Frigate units) at the start of the ramp
++CR_MOVE_MIN_NEAR = 0.25  # ... and for fully near targets
++CR_LEAD_S = 2.4  # lead time: decision latency plus the proxy's emulated move time
++CR_LEAD_MAX = 0.6  # cap on the velocity lead (Frigate units)
++CR_VEL_MIN = 0.12  # |velocity| (Frigate units/s) below this is jitter
++CR_VEL_WINDOW_S = 1.2  # velocity fit window (samples since the camera last stopped)
++CR_VEL_MIN_SPAN_S = 0.35
++CR_VEL_CACHE_S = 3.0  # reuse the last fitted velocity right after a move
++CR_STALE_S = 0.8  # tracked object unseen this long: adopt a new person (ID switch)
++CR_CHASE_AFTER_S = 1.0  # tracked object unseen this long after leaving at a side: chase
++# CLOSE-RANGE END
++# ---------------------------------------------------------------------------
++
+ 
+ def ptz_moving_at_frame_time(frame_time, ptz_start_time, ptz_stop_time):
+     # Determine if the PTZ was in motion at the set frame time
+@@ -250,6 +278,7 @@
+         self.move_coefficients: dict[str, object] = {}
+         self.zoom_time: dict[str, float] = {}
+         self.zoom_factor: dict[str, object] = {}
++        self.cr_state: dict[str, dict] = {}  # close-range
+ 
+         self.config_subscriber = CameraConfigUpdateSubscriber(
+             self.config,
+@@ -789,6 +818,13 @@
+             centroid_distance < self.tracked_object_metrics[camera]["distance"]
+         )
+ 
++        # close-range: near targets decide on the head aim point, lead and edge rule
++        cr_cmd = self._cr_command(camera, obj)
++        if cr_cmd is not None:
++            self.tracked_object_metrics[camera]["below_distance_threshold"] = (
++                cr_cmd["pan"] == 0 and cr_cmd["tilt"] == 0
++            )
++
+     async def _process_move_queue(self, camera):
+         move_queue = self.move_queues[camera]
+ 
+@@ -1178,6 +1214,153 @@
+         # Don't zoom at all
+         return None
+ 
++    # CLOSE-RANGE START: close-range helpers
++    def _cr_velocity(self, camera, obj):
++        # horizontal velocity in Frigate pan units per second, fitted only on
++        # samples taken since the camera last stopped (one camera pose)
++        state = self.cr_state.setdefault(camera, {})
++        now = obj.obj_data["frame_time"]
++        start = self.ptz_metrics[camera].start_time.value
++        stop = self.ptz_metrics[camera].stop_time.value
++        # (velocity, known): known is False until a fit exists for this target
++        cached = (
++            (state["vx"], True)
++            if "vx" in state and now - state["vx_time"] <= CR_VEL_CACHE_S
++            else (0.0, False)
++        )
++        if start != 0 and stop == 0:
++            return cached
++        width = self.config.cameras[camera].frame_shape[1]
++        samples = [
++            e
++            for e in self.tracked_object_history[camera]
++            if e["frame_time"] > stop and now - e["frame_time"] <= CR_VEL_WINDOW_S
++        ]
++        if (
++            len(samples) >= 3
++            and samples[-1]["frame_time"] - samples[0]["frame_time"]
++            >= CR_VEL_MIN_SPAN_S
++        ):
++            t = np.array([e["frame_time"] for e in samples]) - samples[0]["frame_time"]
++            x = np.array(
++                [((e["box"][0] + e["box"][2]) / 2 / width - 0.5) * 2 for e in samples]
++            )
++            vx = float(np.polyfit(t, x, 1)[0])
++            state["vx"], state["vx_time"] = vx, now
++            return vx, True
++        return cached
++
++    def _cr_command(self, camera, obj):
++        # returns None for small/far targets (upstream behaviour), otherwise a
++        # dict with the pan/tilt to request (0 on an axis = inside the dead band)
++        height, width = self.config.cameras[camera].frame_shape[:2]
++        box = obj.obj_data["box"]
++        s = float(
++            np.clip(
++                ((box[3] - box[1]) / height - CR_NEAR_MIN_HEIGHT)
++                / (CR_NEAR_FULL_HEIGHT - CR_NEAR_MIN_HEIGHT),
++                0.0,
++                1.0,
++            )
++        )
++        if s <= 0:
++            return None
++        state = self.cr_state.setdefault(camera, {})
++        move_min = CR_MOVE_MIN_FAR + (CR_MOVE_MIN_NEAR - CR_MOVE_MIN_FAR) * s
++
++        # vertical: aim near the head instead of the (clipped) box centre
++        head_cut = box[1] <= CR_EDGE * height
++        if head_cut and state.get("head_cut_steps", 0) < CR_HEAD_CUT_MAX_STEPS:
++            head_y = CR_HEAD_CUT_AIM * height
++        elif head_cut:
++            head_y = 0.5 * height  # tilt limit guard: stop pushing up
++        else:
++            head_y = box[1] + (0.5 - CR_HEAD_MARGIN) * height
++        aim_y = (1 - s) * (box[1] + box[3]) / 2 + s * head_y
++        tilt = (0.5 - aim_y / height) * 2
++
++        # horizontal: box centre plus a bounded lead, or the maximum move
++        # toward a side edge the box is clipped by
++        pan = (((box[0] + box[2]) / 2) / width - 0.5) * 2
++        vx, vx_known = self._cr_velocity(camera, obj)
++        lead = 0.0
++        if abs(vx) >= CR_VEL_MIN:
++            lead = float(np.clip(vx * CR_LEAD_S, -CR_LEAD_MAX, CR_LEAD_MAX)) * s
++        left = box[0] <= CR_EDGE * width
++        right = box[2] >= (1 - CR_EDGE) * width
++        side = -1 if left and not right else 1 if right and not left else 0
++        if side and vx_known and vx * side <= -CR_VEL_MIN:
++            side = 0  # clipped but moving inward (entering): aim with the lead
++        if side and not vx_known:
++            pan = 0.0  # clipped, direction unknown yet: wait for a velocity fit
++        elif side:
++            pan = float(side)  # leaving the frame: largest move toward it
++        else:
++            pan = pan + lead
++
++        pan = float(np.clip(pan, -1, 1)) if abs(pan) >= move_min else 0.0
++        tilt = float(np.clip(tilt, -1, 1)) if abs(tilt) >= move_min else 0.0
++        return {
++            "s": s,
++            "pan": pan,
++            "tilt": tilt,
++            "vx": vx,
++            "vx_known": vx_known,
++            "lead": lead,
++            "side": side,
++            "head_cut": head_cut,
++        }
++
++    def _cr_chase(self, camera):
++        # the tracked target left the frame at a side edge (typically while the
++        # camera was blind during a move): make one maximum pan toward it
++        history = self.tracked_object_history[camera]
++        last = history[-1]
++        state = self.cr_state.setdefault(camera, {})
++        now = self.ptz_metrics[camera].frame_time.value
++        if (
++            now - last["frame_time"] < CR_CHASE_AFTER_S
++            or state.get("chased") == last["frame_time"]
++            or ptz_moving_at_frame_time(
++                now,
++                self.ptz_metrics[camera].start_time.value,
++                self.ptz_metrics[camera].stop_time.value,
++            )
++        ):
++            return
++        height, width = self.config.cameras[camera].frame_shape[:2]
++        box = last["box"]
++        if (box[3] - box[1]) / height <= CR_NEAR_MIN_HEIGHT:
++            return
++        left = box[0] <= CR_EDGE * width
++        right = box[2] >= (1 - CR_EDGE) * width
++        side = -1 if left and not right else 1 if right and not left else 0
++        vx_fresh = (
++            "vx" in state
++            and last["frame_time"] - state["vx_time"] <= CR_VEL_CACHE_S
++        )
++        if side and vx_fresh and state["vx"] * side <= -CR_VEL_MIN:
++            side = 0  # it was entering, not leaving
++        elif not side:
++            vx = state.get("vx", 0.0)
++            centre = (((box[0] + box[2]) / 2) / width - 0.5) * 2
++            if (
++                abs(vx) >= CR_VEL_MIN
++                and abs(centre) >= 0.5
++                and np.sign(vx) == np.sign(centre)
++                and vx_fresh
++            ):
++                side = int(np.sign(vx))
++        state["chased"] = last["frame_time"]
++        if not side:
++            return
++        logger.info(
++            f"{camera}: close-range chase: target lost {now - last['frame_time']:.1f}s ago at box {last['box']}, pan {side:+d}"
++        )
++        self._enqueue_move(camera, now, float(side), 0, 0)
++
++    # CLOSE-RANGE END
++
+     def _autotrack_move_ptz(self, camera: str, obj: TrackedObject):
+         camera_config = self.config.cameras[camera]
+         camera_width = camera_config.frame_shape[1]
+@@ -1235,6 +1418,23 @@
+                 f"{camera}: Velocity: {tuple(np.round(average_velocity).flatten().astype(int))}"
+             )
+ 
++        # close-range: near targets replace the centre aim with the head aim point,
++        # lead and edge rule
++        cr_cmd = self._cr_command(camera, obj)
++        if cr_cmd is not None:
++            logger.info(
++                f"{camera}: close-range near move: box {obj.obj_data['box']} s={cr_cmd['s']:.2f} "
++                f"vx={cr_cmd['vx']:+.2f}/s known={cr_cmd['vx_known']} lead={cr_cmd['lead']:+.2f} side={cr_cmd['side']} "
++                f"head_cut={cr_cmd['head_cut']} upstream pan={pan:+.3f} tilt={tilt:+.3f} "
++                f"-> pan={cr_cmd['pan']:+.3f} tilt={cr_cmd['tilt']:+.3f}"
++            )
++            pan, tilt = cr_cmd["pan"], cr_cmd["tilt"]
++            state = self.cr_state.setdefault(camera, {})
++            if cr_cmd["head_cut"] and tilt > 0:
++                state["head_cut_steps"] = state.get("head_cut_steps", 0) + 1
++            elif not cr_cmd["head_cut"]:
++                state["head_cut_steps"] = 0
++
+         zoom = self._get_zoom_amount(
+             camera, obj, predicted_box, predicted_movement_time, debug_zoom=True
+         )
+@@ -1437,6 +1637,7 @@
+                     f"{camera}/ptz_autotracker/active", "ON", retain=False
+                 )
+                 self.tracked_object[camera] = obj
++                self.cr_state[camera] = {}  # close-range
+ 
+                 self.tracked_object_history[camera].append(copy.deepcopy(obj.obj_data))
+                 self._autotrack_move_ptz(camera, obj)
+@@ -1475,6 +1676,40 @@
+ 
+                 return
+ 
++            # CLOSE-RANGE START: close-range tracker ID switch. Upstream ignores every
++            # other object while the tracked one is merely disappeared (up to
++            # max_disappeared, 5 s), and the return_preset timeout fires first.
++            if (
++                self.tracked_object[camera] is not None
++                and self.tracked_object_history[camera]
++                and obj.obj_data["id"] != self.tracked_object[camera].obj_data["id"]
++                and obj.camera_config.name == camera
++                and obj.obj_data["label"] in self.object_types[camera]
++                and not obj.previous["false_positive"]
++                and not obj.false_positive
++                and obj.active
++                and obj.obj_data["frame_time"]
++                - self.tracked_object_history[camera][-1]["frame_time"]
++                >= CR_STALE_S
++                and not ptz_moving_at_frame_time(
++                    obj.obj_data["frame_time"],
++                    self.ptz_metrics[camera].start_time.value,
++                    self.ptz_metrics[camera].stop_time.value,
++                )
++            ):
++                logger.info(
++                    f"{camera}: close-range ID switch: {self.tracked_object[camera].obj_data['id']} stale "
++                    f"{obj.obj_data['frame_time'] - self.tracked_object_history[camera][-1]['frame_time']:.1f}s, "
++                    f"adopting {obj.obj_data['id']} {obj.obj_data['box']}"
++                )
++                self.tracked_object[camera] = obj
++                self.tracked_object_history[camera].clear()
++                self.tracked_object_history[camera].append(copy.deepcopy(obj.obj_data))
++                self._calculate_tracked_object_metrics(camera, obj)
++                self._autotrack_move_ptz(camera, obj)
++                return
++            # CLOSE-RANGE END
++
+             if (
+                 # The tracker lost an object, so let's check the previous object's region and compare it with the incoming object
+                 # If it's within bounds, start tracking that object.
+@@ -1492,6 +1727,16 @@
+                         obj.obj_data["box"],
+                     )
+                     < 0.2
++                    # close-range: upstream adopts only boxes with IoU < 0.2, which
++                    # rejects exactly the large overlapping box of a close-range
++                    # ID switch; when the lost target was near, adopt any
++                    # candidate (tracking is person-only on this camera)
++                    or (
++                        self.tracked_object_history[camera][-1]["box"][3]
++                        - self.tracked_object_history[camera][-1]["box"][1]
++                    )
++                    / self.config.cameras[camera].frame_shape[0]
++                    > CR_NEAR_MIN_HEIGHT
+                 ):
+                     logger.debug(
+                         f"{camera}: Reacquired object: {obj.obj_data['id']} {obj.obj_data['box']} {obj.obj_data['frame_time']}"
+@@ -1523,6 +1768,17 @@
+                 }
+ 
+     async def camera_maintenance(self, camera):
++        # close-range: target lost at a side edge: one chase move toward it
++        if (
++            self.autotracker_init.get(camera)
++            and not self.calibrating[camera]
++            and self.tracked_object[camera] is not None
++            and self.tracked_object_history[camera]
++            and self.ptz_metrics[camera].motor_stopped.is_set()
++            and not self.move_queue_locks[camera].locked()
++        ):
++            self._cr_chase(camera)
++
+         # bail and don't check anything if we're not set up yet, calibrating, or
+         # tracking an object. a camera enabled at runtime has no autotracker_init
+         # entry until autotrack_object sets it up

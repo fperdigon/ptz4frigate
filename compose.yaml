@@ -1,0 +1,34 @@
+services:
+  onvif-fov-proxy:
+    build: .
+    container_name: onvif-fov-proxy
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      CAMERA_URL: ${CAMERA_URL:?required}
+      CAMERA_USER: ${CAMERA_USER:-admin}
+      CAMERA_PASSWORD: ${CAMERA_PASSWORD:?required}
+      PROXY_USER: ${FRIGATE_ONVIF_PROXY_USER:?required}
+      PROXY_PASSWORD: ${FRIGATE_ONVIF_PROXY_PASSWORD:?required}
+      PUBLIC_URL: ${PUBLIC_URL:?required}
+      PORT: '8899'
+      CONFIG_FILE: /app/config.json
+      AUTH_LATCH_FILE: /state/auth-failed
+    volumes:
+      - ./config.json:/app/config.json:ro
+      - ./state:/state
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+    mem_limit: 128m
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8899/healthz', timeout=2).close()"]
+      interval: 30s
+      timeout: 3s
+      retries: 3

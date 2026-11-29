@@ -1,0 +1,22 @@
+# Merge under your existing camera entry in the Frigate config.
+# Supply the variables below to the Frigate container's environment (Frigate does not read
+# the proxy's .env). FRIGATE_ONVIF_PROXY_HOST is the LAN address of the machine running the
+# proxy (not localhost when Frigate runs in a bridged container).
+# Enable only after proxy calibration and after setting "read_only": false in the proxy config.
+onvif:
+  host: "{FRIGATE_ONVIF_PROXY_HOST}"
+  port: 8899
+  user: "{FRIGATE_ONVIF_PROXY_USER}"
+  password: "{FRIGATE_ONVIF_PROXY_PASSWORD}"
+  profile: profile_1
+  tls_insecure: false
+  ignore_time_mismatch: false
+  autotracking:
+    enabled: true
+    calibrate_on_startup: false
+    zooming: disabled
+    track:
+      - person
+    required_zones: []
+    return_preset: "home"    # rest preset with tilt headroom (see examples/tapo-c500-NOTES.md)
+    timeout: 4               # recover sooner after losing a close target

@@ -1,0 +1,6 @@
+*
+!proxy.py
+!schema.py
+!motion.py
+!verify_readonly.py
+!Dockerfile
