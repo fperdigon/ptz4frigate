@@ -43,26 +43,58 @@ MAX_FRAME_W = 960
 
 # --------------------------------------------------------------------------- errors / clocks
 class CalibrationError(Exception):
+    """Base error for any calibration failure (measurement, transport or setup problem)."""
     pass
 
 
 class SafetyError(CalibrationError):
+    """Raised when a command would break a hard safety limit (disallowed operation, step above --max-step, bad timeout, empty target)."""
     pass
 
 
 class AuthAbort(CalibrationError):
+    """Raised when camera or snapshot authentication was rejected; the run must stop and never retry auth."""
     pass
 
 
 class OnvifFault(CalibrationError):
+    """ONVIF SOAP fault returned by the camera.
+
+    Attributes:
+        status: HTTP status code of the response (int).
+        code: top-level fault code string, '' if none.
+        subcodes: list of nested fault code strings (list of str).
+        reason: human-readable fault reason text (str).
+    """
     def __init__(self, status, code, subcodes, reason):
+        """Build the fault and its combined error message.
+
+        Args:
+            status: HTTP status code of the response (int).
+            code: top-level fault code (str).
+            subcodes: nested fault codes in order (list of str).
+            reason: fault reason text (str).
+
+        Returns:
+            None.
+        """
         CalibrationError.__init__(self, '%s %s %s' % (code, '/'.join(subcodes), reason))
         self.status, self.code, self.subcodes, self.reason = status, code, subcodes, reason
 
     def short(self):
+        """Return the most specific fault code without its namespace prefix.
+
+        Returns:
+            str: last subcode (else the top code, else 'fault') with any 'prefix:' removed.
+        """
         return (self.subcodes[-1] if self.subcodes else self.code or 'fault').split(':')[-1]
 
     def is_unsupported(self):
+        """Tell whether the fault means the camera does not support the requested operation.
+
+        Returns:
+            bool: True if the code, subcodes or reason contain a known "not supported/implemented" marker (case-insensitive).
+        """
         s = (self.code + ' ' + ' '.join(self.subcodes) + ' ' + self.reason).lower()
         return any(k in s for k in ('actionnotsupported', 'notsupported', 'notimplemented', 'optionaltimenotsupported'))
 
@@ -72,17 +104,47 @@ from clocks import RealClock, VirtualClock  # noqa: E402,F401
 
 # --------------------------------------------------------------------------- frame sources
 class FrameSource:
+    """Base class for a source of camera frames.
+
+    Attributes:
+        capture_time: optional time the last grabbed frame was captured, in the calibrator clock's time base (float seconds).
+            A source that knows it sets it; otherwise the request midpoint is used. None by default.
+    """
     # Optional: a source that knows when its last frame was captured (in the calibrator clock's
     # time base) sets `capture_time`; otherwise the request midpoint is used.
     capture_time = None
     def grab(self):
+        """Capture one frame.
+
+        Returns:
+            numpy.ndarray: BGR image.
+
+        Raises:
+            NotImplementedError: always, in the base class; subclasses must override.
+        """
         raise NotImplementedError
 
     def close(self):
+        """Release any resources held by the source (no-op in the base class).
+
+        Returns:
+            None.
+        """
         pass
 
 
 def _decode(data):
+    """Decode encoded image bytes into a BGR image.
+
+    Args:
+        data: encoded image bytes, e.g. JPEG (bytes).
+
+    Returns:
+        numpy.ndarray: decoded BGR image.
+
+    Raises:
+        CalibrationError: if the bytes are not a decodable image.
+    """
     img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
     if img is None:
         raise CalibrationError('Snapshot is not a decodable image')
@@ -90,9 +152,30 @@ def _decode(data):
 
 
 class HttpSnapshotSource(FrameSource):
-    """HTTP JPEG snapshot (Frigate latest.jpg, go2rtc frame.jpeg, camera snapshot URI)."""
+    """Frame source reading an HTTP JPEG snapshot (Frigate latest.jpg, go2rtc frame.jpeg, camera snapshot URI).
+
+    Digest and basic auth are supported; system proxies are bypassed. After a 401/403 the source (or its `client`
+    attribute, when set) is marked blocked and never contacts the server again.
+
+    Args:
+        url: snapshot URL (str).
+        user: optional username for digest/basic auth (str or None).
+        password: password for `user`; None is treated as empty (str or None).
+        timeout: per-request timeout in seconds (float).
+    """
 
     def __init__(self, url, user=None, password=None, timeout=10):
+        """Create the source and its URL opener.
+
+        Args:
+            url: snapshot URL (str).
+            user: optional username for digest/basic auth (str or None).
+            password: password for `user`; None is treated as empty (str or None).
+            timeout: per-request timeout in seconds (float).
+
+        Returns:
+            None.
+        """
         self.url, self.timeout = url, timeout
         handlers = [urllib.request.ProxyHandler({})]
         if user:
@@ -102,9 +185,25 @@ class HttpSnapshotSource(FrameSource):
         self.opener = urllib.request.build_opener(*handlers)
 
     def resolve_url(self):
+        """Return the URL to request.
+
+        Returns:
+            str: the configured snapshot URL.
+        """
         return self.url
 
     def grab(self):
+        """Download and decode one snapshot.
+
+        Returns:
+            numpy.ndarray: decoded BGR image (response body read up to 20 MB).
+
+        Raises:
+            AuthAbort: if the server answers 401/403, or auth was rejected earlier (no further requests are sent).
+            CalibrationError: on any other HTTP error or an undecodable image.
+
+        Side effects: one HTTP request; sets the `blocked` flag on the owning client (or on self) after an auth rejection.
+        """
         state = getattr(self, 'client', self)
         if getattr(state, 'blocked', False):
             raise AuthAbort('Snapshot authentication previously rejected')
@@ -122,13 +221,37 @@ class HttpSnapshotSource(FrameSource):
 
 
 class OnvifSnapshotSource(HttpSnapshotSource):
-    """Snapshot URI obtained once via ONVIF GetSnapshotUri."""
+    """HTTP snapshot source whose URL is obtained once through ONVIF GetSnapshotUri.
+
+    Attributes:
+        client: OnvifClient used to look up the snapshot URI and supplying the credentials.
+    """
 
     def __init__(self, client, user, password):
+        """Create the source; the URL is resolved lazily on first use.
+
+        Args:
+            client: OnvifClient used for GetSnapshotUri and credentials.
+            user: username for snapshot auth (str).
+            password: password for snapshot auth (str).
+
+        Returns:
+            None.
+        """
         HttpSnapshotSource.__init__(self, '', user, password)
         self.client, self._resolved = client, None
 
     def resolve_url(self):
+        """Return the snapshot URI, asking the camera on the first call only.
+
+        Returns:
+            str: snapshot URI from GetSnapshotUri (cached afterwards).
+
+        Raises:
+            CalibrationError: if the camera returns no snapshot URI (via the client).
+
+        Side effects: first call sends GetSnapshotUri and replaces the URL opener with one using the client's digest/basic credentials.
+        """
         if self._resolved is None:
             uri = self.client.get_snapshot_uri()
             self._resolved = uri
@@ -140,12 +263,40 @@ class OnvifSnapshotSource(HttpSnapshotSource):
 
 
 class RtspSource(FrameSource):
+    """Frame source reading an RTSP stream through OpenCV.
+
+    Attributes:
+        cap: the cv2.VideoCapture.
+        flush: number of buffered frames discarded before each read (int).
+    """
     def __init__(self, url, flush=5):
+        """Open the RTSP stream.
+
+        Args:
+            url: RTSP URL (str).
+            flush: frames to drop before each read so the frame is recent (int).
+
+        Returns:
+            None.
+
+        Raises:
+            CalibrationError: if the stream cannot be opened.
+
+        Side effects: opens a network video capture.
+        """
         self.cap, self.flush = cv2.VideoCapture(url), flush
         if not self.cap.isOpened():
             raise CalibrationError('Cannot open RTSP stream')
 
     def grab(self):
+        """Read the most recent frame, skipping buffered ones.
+
+        Returns:
+            numpy.ndarray: BGR image.
+
+        Raises:
+            CalibrationError: if the read fails.
+        """
         for _ in range(self.flush):
             self.cap.grab()
         ok, img = self.cap.read()
@@ -154,16 +305,44 @@ class RtspSource(FrameSource):
         return img
 
     def close(self):
+        """Release the video capture.
+
+        Returns:
+            None.
+
+        Side effects: closes the stream.
+        """
         self.cap.release()
 
 
 class CallableSource(FrameSource):
-    """Wrap any zero-argument callable returning a BGR ndarray (used by the simulator tests)."""
+    """Frame source wrapping any zero-argument callable that returns a BGR ndarray (used by the simulator tests).
+
+    Attributes:
+        fn: callable returning a BGR image.
+        stamp: optional zero-argument callable returning the capture time of the frame just produced.
+    """
 
     def __init__(self, fn, stamp=None):
+        """Store the frame callable and optional capture-time callable.
+
+        Args:
+            fn: zero-argument callable returning a BGR ndarray.
+            stamp: optional zero-argument callable returning the capture time (float seconds); None to use the request midpoint.
+
+        Returns:
+            None.
+        """
         self.fn, self.stamp = fn, stamp
 
     def grab(self):
+        """Call the wrapped callable for one frame.
+
+        Returns:
+            numpy.ndarray: the image returned by `fn`.
+
+        Side effects: sets `capture_time` from `stamp()` when a stamp callable was given.
+        """
         img = self.fn()
         if self.stamp is not None:
             self.capture_time = self.stamp()
@@ -171,6 +350,14 @@ class CallableSource(FrameSource):
 
 
 def normalise(img):
+    """Downscale a frame so its width does not exceed MAX_FRAME_W.
+
+    Args:
+        img: image (numpy.ndarray, height x width [x channels]).
+
+    Returns:
+        numpy.ndarray: the same image if already narrow enough, else a copy resized to MAX_FRAME_W wide keeping the aspect ratio.
+    """
     h, w = img.shape[:2]
     if w > MAX_FRAME_W:
         img = cv2.resize(img, (MAX_FRAME_W, int(round(h * MAX_FRAME_W / w))), interpolation=cv2.INTER_AREA)
@@ -182,20 +369,55 @@ _ORB = None
 
 
 def _gray(img):
+    """Convert an image to single-channel grayscale.
+
+    Args:
+        img: BGR (3-dimensional) or already gray image (numpy.ndarray).
+
+    Returns:
+        numpy.ndarray: grayscale image (the input unchanged if it is not 3-dimensional).
+    """
     return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
 
 
 def small_gray(img):
+    """Produce a tiny blurred grayscale thumbnail for cheap frame-difference checks.
+
+    Args:
+        img: BGR or gray image (numpy.ndarray).
+
+    Returns:
+        numpy.ndarray: float32 gray image 160 pixels wide (aspect kept), Gaussian-blurred with a 5x5 kernel.
+    """
     g = _gray(img)
     s = cv2.resize(g, (160, max(1, int(round(g.shape[0] * 160.0 / g.shape[1])))), interpolation=cv2.INTER_AREA)
     return cv2.GaussianBlur(s.astype(np.float32), (5, 5), 0)
 
 
 def frame_motion(a_small, b_small):
+    """Measure how much two thumbnails differ.
+
+    Args:
+        a_small: first thumbnail from small_gray (numpy.ndarray).
+        b_small: second thumbnail of the same size (numpy.ndarray).
+
+    Returns:
+        float: mean absolute pixel difference (gray levels).
+    """
     return float(np.mean(np.abs(a_small - b_small)))
 
 
 def count_keypoints(img):
+    """Count ORB keypoints in an image to judge whether the scene is textured enough to track.
+
+    Args:
+        img: BGR or gray image (numpy.ndarray).
+
+    Returns:
+        int: number of detected ORB keypoints (at most 2000).
+
+    Side effects: lazily creates the module-level ORB detector `_ORB`.
+    """
     global _ORB
     if _ORB is None:
         _ORB = cv2.ORB_create(nfeatures=2000, fastThreshold=10)
@@ -204,6 +426,16 @@ def count_keypoints(img):
 
 @dataclass
 class Shift:
+    """Measured displacement of the image centre between two frames.
+
+    Attributes:
+        dx: horizontal content displacement of the image centre in pixels (+ = content moved right).
+        dy: vertical content displacement in pixels (+ = content moved down).
+        inliers: number of RANSAC inlier matches (int).
+        matches: number of matches that passed the ratio test (int).
+        w: frame width in pixels (int).
+        h: frame height in pixels (int).
+    """
     dx: float          # content displacement of the image centre, pixels (+ = content moved right)
     dy: float          # (+ = content moved down)
     inliers: int
@@ -213,20 +445,47 @@ class Shift:
 
     @property
     def fx(self):
+        """Return the horizontal shift as a fraction of the frame width.
+
+        Returns:
+            float: dx / w.
+        """
         return self.dx / self.w
 
     @property
     def fy(self):
+        """Return the vertical shift as a fraction of the frame height.
+
+        Returns:
+            float: dy / h.
+        """
         return self.dy / self.h
 
     def fov(self):
-        """(pan, tilt) FOV units. +pan = content moved left, +tilt = content moved down."""
+        """Convert the shift to Frigate FOV units.
+
+        Returns:
+            tuple (pan, tilt) of floats in FOV units (1.0 = half a frame); +pan = content moved left, +tilt = content moved down.
+        """
         return -2.0 * self.fx, 2.0 * self.fy
 
 
 def estimate_shift(a, b, min_inliers=12):
-    """Displacement of the image centre between two frames: ORB + ratio test + RANSAC homography.
-    Robust to the perspective change of tilting, unlike phase correlation. None if no reliable match."""
+    """Estimate the displacement of the image centre between two frames.
+
+    Uses ORB features, a ratio test and a RANSAC homography (falling back to a partial affine transform when the
+    homography is unreliable). Robust to the perspective change of tilting, unlike phase correlation.
+
+    Args:
+        a: reference frame (BGR or gray numpy.ndarray).
+        b: later frame of the same size (numpy.ndarray).
+        min_inliers: minimum keypoints, good matches and RANSAC inliers required (int).
+
+    Returns:
+        Shift with the centre displacement in pixels, or None if no reliable match was found.
+
+    Side effects: lazily creates the module-level ORB detector `_ORB`.
+    """
     global _ORB
     if _ORB is None:
         _ORB = cv2.ORB_create(nfeatures=2000, fastThreshold=10)
@@ -263,7 +522,18 @@ def estimate_shift(a, b, min_inliers=12):
 
 
 def phase_shift(a, b):
-    """Phase-correlation cross-check only. Returns (dx, dy) content shift in pixels or None."""
+    """Estimate the content shift by phase correlation (cross-check only, never used for tables).
+
+    Args:
+        a: reference frame (BGR or gray numpy.ndarray).
+        b: later frame of the same size (numpy.ndarray).
+
+    Returns:
+        tuple (dx, dy) of floats: content shift in pixels.
+
+    Raises:
+        cv2.error: propagated from OpenCV if the correlation cannot be computed.
+    """
     ga, gb = np.float32(_gray(a)), np.float32(_gray(b))
     win = cv2.createHanningWindow((ga.shape[1], ga.shape[0]), cv2.CV_32F)
     (dx, dy), _ = cv2.phaseCorrelate(ga, gb, win)
@@ -273,6 +543,14 @@ def phase_shift(a, b):
 # --------------------------------------------------------------------------- ONVIF client
 @dataclass
 class Status:
+    """Parsed ONVIF PTZ status.
+
+    Attributes:
+        pan: reported pan Position, or None if absent (float or None).
+        tilt: reported tilt Position (float or None).
+        zoom: reported zoom Position (float or None).
+        move_pan_tilt: MoveStatus text for pan/tilt, e.g. IDLE or MOVING (str or None).
+    """
     pan: Optional[float] = None
     tilt: Optional[float] = None
     zoom: Optional[float] = None
@@ -281,6 +559,14 @@ class Status:
 
 @dataclass
 class NodeInfo:
+    """PTZ node capabilities relevant to calibration.
+
+    Attributes:
+        relative_spaces: URIs of supported relative pan/tilt translation spaces (list of str).
+        continuous_pan_tilt: True if a continuous pan/tilt velocity space exists.
+        absolute_zoom: True if an absolute zoom position space exists.
+        absolute_pan_tilt: True if an absolute pan/tilt position space exists.
+    """
     relative_spaces: List[str] = field(default_factory=list)
     continuous_pan_tilt: bool = False
     absolute_zoom: bool = False
@@ -288,13 +574,48 @@ class NodeInfo:
 
 
 class OnvifClient:
-    """Digest-auth SOAP client with the safety rules baked in."""
+    """Digest-auth SOAP client for ONVIF PTZ and media calls with the safety rules baked in.
+
+    Only operations in ALLOWED are ever sent, motion commands are rate limited and capped, and after an auth
+    failure nothing more is sent.
+
+    Attributes:
+        url: PTZ service URL (str).
+        media_url: media service URL (str).
+        user, password: credentials (str).
+        profile: media profile token (str).
+        clock: clock providing now()/sleep().
+        max_step: hard cap on |generic| speed or translation (float).
+        min_interval: minimum seconds between motion commands (float).
+        timeout: HTTP timeout in seconds (float).
+        blocked: True once authentication was rejected.
+        last_cmd: send time of the last throttled motion command.
+        last_stop: send time of the last Stop (None if none sent).
+        sent: operation names sent so far, in order (list of str).
+    """
     PTZ_COMMANDS = ('RelativeMove', 'ContinuousMove', 'GotoPreset', 'AbsoluteMove')
     ALLOWED = {'GetStatus', 'GetPresets', 'GetNodes', 'GetProfiles', 'GetSnapshotUri', 'RelativeMove', 'ContinuousMove',
                'Stop', 'GotoPreset', 'AbsoluteMove'}
 
     def __init__(self, url, user, password, profile='profile_1', clock=None, max_step=0.3, min_interval=2.5,
                  media_url=None, timeout=10, log=None):
+        """Create the client.
+
+        Args:
+            url: PTZ service URL (str).
+            user: camera username (str).
+            password: camera password (str).
+            profile: media profile token (str).
+            clock: object with now() and sleep(); a RealClock when None.
+            max_step: hard cap on |generic| values for motion commands (float).
+            min_interval: minimum seconds between motion commands (float).
+            media_url: media service URL; defaults to `url` when None (str or None).
+            timeout: HTTP timeout in seconds (float).
+            log: accepted for call compatibility; not used by the client.
+
+        Returns:
+            None.
+        """
         self.url, self.media_url = url, media_url or url
         self.user, self.password, self.profile = user, password, profile
         self.clock = clock or RealClock()
@@ -307,6 +628,26 @@ class OnvifClient:
 
     # ----- transport
     def _call(self, op, inner='', ns=p.PTZ, url=None):
+        """Send one allowed ONVIF operation and return the parsed response.
+
+        Args:
+            op: operation name; must be in ALLOWED (str).
+            inner: XML fragment placed inside the request element (str).
+            ns: XML namespace of the operation (str); PTZ namespace by default.
+            url: service URL override; the PTZ URL when None (str or None).
+
+        Returns:
+            xml.etree.ElementTree.Element: root of the parsed SOAP response.
+
+        Raises:
+            SafetyError: if `op` is not in ALLOWED.
+            AuthAbort: if auth already failed, or the camera rejects auth now (HTTP 401/403 style failure).
+            CalibrationError: on network errors or an unparseable response.
+            OnvifFault: if the response holds a SOAP Fault or an HTTP status of 400 or more.
+
+        Side effects: sleeps to honour min_interval before motion commands, sends an HTTP request, updates last_cmd,
+        last_stop, sent and (on auth failure) blocked.
+        """
         if op not in self.ALLOWED:
             raise SafetyError('Operation not allowed: ' + op)
         if self.blocked:
@@ -348,6 +689,15 @@ class OnvifClient:
 
     @staticmethod
     def _fault(code, fault):
+        """Convert a SOAP Fault element into an OnvifFault.
+
+        Args:
+            code: HTTP status code (int).
+            fault: the Fault element, or None when only the HTTP status indicated failure.
+
+        Returns:
+            OnvifFault carrying the first fault code as the top code, the rest as subcodes and the reason text.
+        """
         codes, reason = [], ''
         top = ''
         if fault is not None:
@@ -363,15 +713,42 @@ class OnvifClient:
         return OnvifFault(code, top, codes[1:], reason)
 
     def _cap(self, *values):
+        """Check that motion values respect the --max-step cap.
+
+        Args:
+            *values: generic pan/tilt values to check (float).
+
+        Returns:
+            None.
+
+        Raises:
+            SafetyError: if any value is non-finite or its magnitude exceeds max_step.
+        """
         for v in values:
             if not math.isfinite(v) or abs(v) > self.max_step + 1e-9:
                 raise SafetyError('|%s| exceeds --max-step %s' % (v, self.max_step))
 
     def _tok(self):
+        """Build the ProfileToken XML element for the configured profile.
+
+        Returns:
+            str: XML fragment with the escaped profile token.
+        """
         return '<x:ProfileToken>%s</x:ProfileToken>' % escape(self.profile)
 
     # ----- read-only operations
     def get_status(self):
+        """Read the current PTZ status.
+
+        Returns:
+            Status with pan, tilt, zoom and move_pan_tilt; fields the camera does not report stay None
+            (an attribute missing from a present element becomes NaN).
+
+        Raises:
+            OnvifFault, AuthAbort, CalibrationError: propagated from _call.
+
+        Side effects: sends GetStatus.
+        """
         r = self._call('GetStatus', self._tok())
         st = Status()
         pt = next((e for e in r.iter(p.q(p.TT, 'Position'))), None)
@@ -388,10 +765,30 @@ class OnvifClient:
         return st
 
     def get_presets(self):
+        """List the camera's PTZ presets.
+
+        Returns:
+            list of (token, name) tuples (str, str or None).
+
+        Raises:
+            OnvifFault, AuthAbort, CalibrationError: propagated from _call.
+
+        Side effects: sends GetPresets.
+        """
         r = self._call('GetPresets', self._tok())
         return [(e.get('token'), e.findtext(p.q(p.TT, 'Name'))) for e in r.iter(p.q(p.PTZ, 'Preset'))]
 
     def get_nodes(self):
+        """Read the PTZ node capabilities.
+
+        Returns:
+            NodeInfo describing relative translation spaces, continuous pan/tilt, and absolute zoom/pan-tilt support.
+
+        Raises:
+            OnvifFault, AuthAbort, CalibrationError: propagated from _call.
+
+        Side effects: sends GetNodes.
+        """
         r = self._call('GetNodes')
         info = NodeInfo()
         for e in r.iter():
@@ -408,10 +805,31 @@ class OnvifClient:
         return info
 
     def get_profiles(self):
+        """List the media profile tokens.
+
+        Returns:
+            list of str: profile tokens from the media service.
+
+        Raises:
+            OnvifFault, AuthAbort, CalibrationError: propagated from _call.
+
+        Side effects: sends GetProfiles to the media URL.
+        """
         r = self._call('GetProfiles', ns=MEDIA, url=self.media_url)
         return [e.get('token') for e in r.iter(p.q(MEDIA, 'Profiles'))]
 
     def get_snapshot_uri(self):
+        """Ask the camera for the snapshot URI of the configured profile.
+
+        Returns:
+            str: snapshot URI, stripped.
+
+        Raises:
+            CalibrationError: if the camera returns no URI.
+            OnvifFault, AuthAbort: propagated from _call.
+
+        Side effects: sends GetSnapshotUri to the media URL.
+        """
         r = self._call('GetSnapshotUri', '<x:ProfileToken xmlns:x="%s">%s</x:ProfileToken>' % (MEDIA, escape(self.profile)), ns=MEDIA, url=self.media_url)
         uri = next((e.text for e in r.iter(p.q(p.TT, 'Uri')) if e.text), None)
         if not uri:
@@ -420,11 +838,42 @@ class OnvifClient:
 
     # ----- motion operations (all capped)
     def relative_move(self, pan, tilt):
+        """Send a capped RelativeMove in the generic translation space.
+
+        Args:
+            pan: generic pan translation, |pan| <= max_step (float).
+            tilt: generic tilt translation, |tilt| <= max_step (float).
+
+        Returns:
+            xml.etree.ElementTree.Element: parsed response.
+
+        Raises:
+            SafetyError: if either value exceeds the cap or is non-finite.
+            OnvifFault, AuthAbort, CalibrationError: propagated from _call.
+
+        Side effects: sends RelativeMove (throttled by min_interval); the camera moves.
+        """
         self._cap(pan, tilt)
         return self._call('RelativeMove', '<x:ProfileToken>%s</x:ProfileToken><x:Translation><tt:PanTilt x="%.6f" y="%.6f" space="%s"/></x:Translation>'
                           % (escape(self.profile), pan, tilt, p.GENERIC))
 
     def continuous_move(self, vx, vy, timeout_s):
+        """Send a capped ContinuousMove with a camera-side timeout.
+
+        Args:
+            vx: generic pan velocity, |vx| <= max_step (float).
+            vy: generic tilt velocity, |vy| <= max_step (float).
+            timeout_s: seconds after which the camera stops by itself; must be in (0, 8], rounded up to whole seconds (float).
+
+        Returns:
+            xml.etree.ElementTree.Element: parsed response.
+
+        Raises:
+            SafetyError: if a velocity exceeds the cap or timeout_s is outside (0, 8] or non-finite.
+            OnvifFault, AuthAbort, CalibrationError: propagated from _call.
+
+        Side effects: sends ContinuousMove (throttled by min_interval); the camera moves.
+        """
         self._cap(vx, vy)
         if not math.isfinite(timeout_s) or not 0 < timeout_s <= 8:
             raise SafetyError('ContinuousMove timeout must be in (0, 8] seconds')
@@ -432,12 +881,51 @@ class OnvifClient:
                           '<x:Timeout>PT%dS</x:Timeout>' % (escape(self.profile), vx, vy, VELOCITY_GENERIC, int(math.ceil(timeout_s))))
 
     def stop(self):
+        """Stop all pan/tilt and zoom motion.
+
+        Returns:
+            xml.etree.ElementTree.Element: parsed response.
+
+        Raises:
+            OnvifFault, AuthAbort, CalibrationError: propagated from _call.
+
+        Side effects: sends Stop; records last_stop and counts it toward the motion throttle.
+        """
         return self._call('Stop', '<x:ProfileToken>%s</x:ProfileToken><x:PanTilt>true</x:PanTilt><x:Zoom>true</x:Zoom>' % escape(self.profile))
 
     def goto_preset(self, token):
+        """Move the camera to a stored preset.
+
+        Args:
+            token: preset token (any value, converted to str).
+
+        Returns:
+            xml.etree.ElementTree.Element: parsed response.
+
+        Raises:
+            OnvifFault, AuthAbort, CalibrationError: propagated from _call.
+
+        Side effects: sends GotoPreset (throttled by min_interval); the camera moves.
+        """
         return self._call('GotoPreset', '<x:ProfileToken>%s</x:ProfileToken><x:PresetToken>%s</x:PresetToken>' % (escape(self.profile), escape(str(token))))
 
     def absolute_move(self, pan=None, tilt=None, zoom=None):
+        """Move the camera to an absolute pan/tilt and/or zoom position.
+
+        Args:
+            pan: absolute pan position; used only together with `tilt` (float or None).
+            tilt: absolute tilt position; used only together with `pan` (float or None).
+            zoom: absolute zoom position (float or None).
+
+        Returns:
+            xml.etree.ElementTree.Element: parsed response.
+
+        Raises:
+            SafetyError: if no complete target was given (neither pan+tilt nor zoom).
+            OnvifFault, AuthAbort, CalibrationError: propagated from _call.
+
+        Side effects: sends AbsoluteMove (throttled by min_interval); the camera moves.
+        """
         parts = ''
         if pan is not None and tilt is not None:
             parts += '<tt:PanTilt x="%.6f" y="%.6f"/>' % (pan, tilt)
@@ -451,6 +939,26 @@ class OnvifClient:
 # --------------------------------------------------------------------------- measurement records
 @dataclass
 class Rec:
+    """One measurement record of a single commanded move.
+
+    Attributes:
+        phase: phase name, 'main' or 'zoom:<level>' (str).
+        axis: 'pan' or 'tilt' (str).
+        direction: +1 or -1 (int).
+        step: commanded generic magnitude (float).
+        rep: repeat index (int).
+        status: ok, rejected, ignored or failed (str).
+        fault: fault or failure description, '' if none (str).
+        fov: measured shift along the commanded axis in FOV units (float).
+        fov_cross: measured shift on the other axis in FOV units (float).
+        frac: same shift as a fraction of the frame dimension (float).
+        inliers: RANSAC inlier count (int).
+        pc_fov: phase-correlation cross-check in FOV units (float or None).
+        onset: seconds from command to first visible motion (float or None).
+        settle: seconds from command to last visible motion (float or None).
+        pos_delta: change of the camera-reported Position on that axis (float or None).
+        ms_during: MoveStatus text sampled while moving (str or None).
+    """
     phase: str
     axis: str
     direction: int
@@ -471,6 +979,31 @@ class Rec:
 
 @dataclass
 class Options:
+    """Calibration run settings, validated on construction.
+
+    Attributes:
+        steps: generic step magnitudes to test (tuple of float, each in (0, max_step]).
+        repeats: repeats per direction and step, 1 to 20 (int).
+        max_step: hard cap on |generic|, in (0, 0.3] (float).
+        min_interval: minimum seconds between motion commands (float).
+        spread_threshold: relative spread above which a step is noisy (float).
+        noisy_step_limit: noisy steps only count up to this step (float).
+        poll_interval: seconds between frame polls while settling (float).
+        quiet_s: seconds without motion that count as settled (float).
+        max_settle: give-up time while waiting for settle, also the wait after absolute moves (float).
+        onset_timeout: seconds to wait for motion to start (float).
+        return_preset: preset token to return to at the end, else AbsoluteMove to the start (str or None).
+        return_iterations: maximum closed-loop return corrections, 1 to 20 (int).
+        return_tolerance: residual fraction of the frame treated as home (float).
+        visual_return: whether to run the closed-loop visual return (bool).
+        drift_limit: drift fraction of the frame that triggers a correction (float).
+        zoom_levels: extra absolute zoom positions to calibrate (tuple of float, each in [0, 1]).
+        measure_continuous: whether to measure continuous-move behaviour (bool).
+        cont_velocity: generic velocity used for continuous pulses (float).
+        cont_durations: pulse durations in seconds (tuple of float, each in (0, 5]).
+        mode: 'auto', 'native' or 'continuous' (str).
+        dry_run: read-only run with no motion (bool).
+    """
     steps: Tuple[float, ...] = (0.015, 0.02, 0.05, 0.1, 0.2, 0.3)
     repeats: int = 2
     max_step: float = 0.3
@@ -494,6 +1027,15 @@ class Options:
     dry_run: bool = False
 
     def __post_init__(self):
+        """Validate every option after construction.
+
+        Returns:
+            None.
+
+        Raises:
+            ValueError: if a numeric option is non-finite or outside its range, an integer option is not an int in range,
+                or steps / cont_durations are empty or contain invalid values (zoom_levels may be empty).
+        """
         limits = {'max_step': (0, 0.3), 'min_interval': (0, 60),
                   'spread_threshold': (0, 1), 'noisy_step_limit': (0, 1),
                   'poll_interval': (0, 5), 'quiet_s': (0, 30), 'max_settle': (0, 60),
@@ -518,7 +1060,14 @@ class Options:
 
 # --------------------------------------------------------------------------- analysis (pure functions)
 def isotonic(vals):
-    """Pool-adjacent-violators: closest non-decreasing sequence."""
+    """Fit the closest non-decreasing sequence with pool-adjacent-violators.
+
+    Args:
+        vals: sequence of numbers (list of float).
+
+    Returns:
+        list of float: non-decreasing sequence of the same length (pooled blocks replaced by their mean).
+    """
     blocks = []
     for v in vals:
         blocks.append([v, 1])
@@ -533,14 +1082,31 @@ def isotonic(vals):
 
 
 def interp(table, x):
+    """Interpolate a calibration table at a point.
+
+    Args:
+        table: calibration pairs accepted by motion.lookup (list of [fov, generic]).
+        x: FOV value to look up (float).
+
+    Returns:
+        float: interpolated output from motion.lookup.
+    """
     return motion.lookup(table, x)
 
 
 def collapse_plateau(mags, rel=0.05, absolute=0.002):
-    """{step: magnitude} -> same without larger steps whose magnitude equals that of the smaller step before them.
+    """Drop larger steps whose magnitude equals that of the smaller step kept before them.
 
     A plateau (bigger command, same measured motion) carries no information for a monotonic table and
     would otherwise create near-duplicate points with unequal +/- entries. The smallest step wins.
+
+    Args:
+        mags: mapping step -> measured magnitude (dict of float to float).
+        rel: relative tolerance for "equal" (float).
+        absolute: absolute tolerance floor for "equal" (float).
+
+    Returns:
+        dict: step -> magnitude without the plateau steps.
     """
     out = {}
     for step in sorted(mags):
@@ -553,7 +1119,14 @@ def collapse_plateau(mags, rel=0.05, absolute=0.002):
 
 
 def _trim_side(points):
-    """points: [(x, y)] with the same sign of x, sorted by |x|. Cut at |x| = 1 by interpolation."""
+    """Cut one side of a table at |x| = 1 by linear interpolation.
+
+    Args:
+        points: (x, y) pairs sharing the sign of x, sorted by |x| (list of tuple).
+
+    Returns:
+        list of (x, y): points up to |x| = 1; the first point beyond 1 is replaced by the interpolated point at x = +/-1 and later points are dropped.
+    """
     out, prev = [], (0.0, 0.0)
     for x, y in points:
         if abs(x) > 1.0:
@@ -566,7 +1139,20 @@ def _trim_side(points):
 
 
 def build_axis(axis, recs, spread_thr=0.15, noisy_step_limit=0.1, min_fov=0.003):
-    """Turn the records of one axis (one phase) into table / deadband / minimum_step plus report facts."""
+    """Turn the records of one axis (one phase) into table, deadband and minimum_step plus report facts.
+
+    Args:
+        axis: 'pan' or 'tilt' (str).
+        recs: Rec records for that axis and phase (list of Rec).
+        spread_thr: relative spread above which a step is noisy (float).
+        noisy_step_limit: noisy steps only count up to this step (float).
+        min_fov: records measuring less than this |FOV| are ignored (float).
+
+    Returns:
+        dict with keys axis, ok, notes, rejected, ignored; when ok is True also sign, inverted, asymmetric,
+        noisy_steps, closed_loop_only, config ({k, deadband, minimum_step, table}), spreads and mags (both per direction).
+        ok is False when there are no usable measurements or no step moved reliably in both directions with two successful repeats.
+    """
     ok = [r for r in recs if r.status == 'ok' and abs(r.fov) >= min_fov]
     res = {'axis': axis, 'ok': False, 'notes': [], 'rejected': sorted({(r.direction, r.step, r.fault) for r in recs if r.status == 'rejected'}),
            'ignored': sorted({(r.direction, r.step) for r in recs if r.status == 'ignored'})}
@@ -614,6 +1200,14 @@ def build_axis(axis, recs, spread_thr=0.15, noisy_step_limit=0.1, min_fov=0.003)
     side_pos = _trim_side(sorted([q for d in (1, -1) for q in pts[d] if q[0] > 0], key=lambda q: q[0]))
     side_neg = _trim_side(sorted([q for d in (1, -1) for q in pts[d] if q[0] < 0], key=lambda q: -q[0]))
     def collapse(side):
+        """Merge points of one table side that share the same |x|, keeping the smaller |y|.
+
+        Args:
+            side: (x, y) pairs (list of tuple).
+
+        Returns:
+            list of (x, y): one point per |x| rounded to 4 decimals.
+        """
         points = {}
         for x, y in side:
             key = round(abs(x), 4)
@@ -652,7 +1246,15 @@ def build_axis(axis, recs, spread_thr=0.15, noisy_step_limit=0.1, min_fov=0.003)
 
 
 def fit_settle(recs_by_axis):
-    """Fit settle = base + per_unit * |generic| (upper envelope + margin). Returns dict of move_status fields or None."""
+    """Fit settle = base + per_unit * |generic| as an upper envelope plus margin.
+
+    Args:
+        recs_by_axis: mapping axis name ('pan' and 'tilt') -> Rec records (dict of str to list of Rec).
+
+    Returns:
+        dict of move_status fields (emulate, base_seconds, pan_seconds_per_unit, tilt_seconds_per_unit,
+        other_move_seconds), or None if no record has a settle time.
+    """
     out, bases, any_data = {}, [], False
     all_settle = []
     for axis, recs in recs_by_axis.items():
@@ -684,9 +1286,24 @@ def fit_settle(recs_by_axis):
 
 
 class LiveModel:
-    """FOV -> generic lookup from the records measured so far; used for drift control and the final return."""
+    """FOV -> generic lookup built from the records measured so far; used for drift control and the final return.
+
+    Attributes:
+        tables: per-axis calibration tables (dict of str to list).
+        min_step: per-axis minimum step (dict of str to float).
+        fallback: minimum step used when an axis has none (float).
+    """
 
     def __init__(self, recs, min_step_fallback=0.015):
+        """Build per-axis tables from measurement records.
+
+        Args:
+            recs: Rec records of one phase (list of Rec).
+            min_step_fallback: minimum step for axes without a successful fit (float).
+
+        Returns:
+            None.
+        """
         self.tables, self.min_step = {}, {}
         for axis in AXES:
             b = build_axis(axis, [r for r in recs if r.axis == axis])
@@ -696,6 +1313,17 @@ class LiveModel:
         self.fallback = min_step_fallback
 
     def generic_for(self, axis, fov, max_step):
+        """Convert a wanted FOV move into a capped generic command.
+
+        Args:
+            axis: 'pan' or 'tilt' (str).
+            fov: wanted FOV change (float).
+            max_step: upper bound on the returned magnitude (float).
+
+        Returns:
+            float: signed generic value, at least the axis minimum step and at most max_step in magnitude;
+            None if the axis has no table, |fov| is below 1e-4, or the table maps it to 0.
+        """
         table = self.tables.get(axis)
         if not table or abs(fov) < 1e-4:
             return None
@@ -710,6 +1338,17 @@ class LiveModel:
 # --------------------------------------------------------------------------- calibrator
 @dataclass
 class Settled:
+    """Result of waiting for the picture to settle after a move.
+
+    Attributes:
+        onset: seconds from the command to the first visible motion (float or None).
+        settle: seconds from the command to the last visible motion (float or None).
+        frame: last grabbed full frame.
+        small: thumbnail of that frame.
+        timed_out: True if the wait ended as 'unsettled' or 'no_fresh_frame'.
+        ms_during: MoveStatus text sampled during the wait (str or None).
+        state: 'settled', 'no_onset', 'no_fresh_frame' or 'unsettled' (str).
+    """
     onset: Optional[float]
     settle: Optional[float]
     frame: Any
@@ -720,7 +1359,35 @@ class Settled:
 
 
 class Calibrator:
+    """Runs the measurement ladders against one camera and builds the calibration result.
+
+    Attributes:
+        client: OnvifClient used for all camera commands.
+        source: FrameSource providing frames.
+        o: Options of the run.
+        clock: clock for now()/sleep() (client's clock by default).
+        log: callable taking log arguments.
+        recs: all Rec records collected (list of Rec).
+        phases: records grouped by phase name (dict of str to list of Rec).
+        cont_points: per-axis continuous-move points (duration, signed FOV, direction).
+        start_status, start_frame: status and frame recorded at the start view.
+        mode: 'native' or 'continuous' once chosen.
+        return_info: details of the return-home procedure (dict).
+        error: description of the error that aborted the run, else None.
+    """
     def __init__(self, client, source, opts, clock=None, log=None):
+        """Create a calibrator with empty state.
+
+        Args:
+            client: OnvifClient for camera commands.
+            source: FrameSource for frames.
+            opts: validated Options.
+            clock: clock with now()/sleep(); defaults to the client's clock.
+            log: callable taking log arguments; defaults to a no-op.
+
+        Returns:
+            None.
+        """
         self.client, self.source, self.o = client, source, opts
         self.clock = clock or client.clock
         self.log = log or (lambda *a: None)
@@ -748,6 +1415,14 @@ class Calibrator:
 
     # ----- helpers
     def grab(self):
+        """Grab one normalised frame and record when it was captured.
+
+        Returns:
+            numpy.ndarray: BGR frame no wider than MAX_FRAME_W.
+
+        Side effects: reads from the source; sets frame_time (source capture time, else request midpoint), increments
+        frames_grabbed and stores the frame size in wh.
+        """
         t0 = self.clock.now()
         self.source.capture_time = None
         img = normalise(self.source.grab())
@@ -760,6 +1435,13 @@ class Calibrator:
         return img
 
     def safe_status(self):
+        """Read the PTZ status, tolerating ONVIF faults.
+
+        Returns:
+            Status, or None if the camera answered with an OnvifFault.
+
+        Side effects: sends GetStatus and stores the result in last_status on success.
+        """
         try:
             st = self.client.get_status()
             self.last_status = st
@@ -768,10 +1450,27 @@ class Calibrator:
             return None
 
     def model(self):
+        """Build a LiveModel from the records of the active phase.
+
+        Returns:
+            LiveModel.
+        """
         return LiveModel([r for r in self.recs if r.phase == self.active_phase])
 
     # ----- preflight / baseline
     def preflight(self):
+        """Check authentication and collect the start position, presets and node capabilities.
+
+        Returns:
+            None.
+
+        Raises:
+            CalibrationError: if the first GetStatus fails with an ONVIF fault.
+            AuthAbort: propagated if authentication is rejected.
+
+        Side effects: sends GetStatus, GetPresets and GetNodes (the last two tolerate faults); sets start_status,
+        last_status, presets and node; logs.
+        """
         self.log('GetStatus (auth check)')
         try:
             self.start_status = self.client.get_status()
@@ -787,6 +1486,18 @@ class Calibrator:
             self.start_status.pan, self.start_status.tilt, self.start_status.zoom, self.presets, self.node.relative_spaces))
 
     def baseline(self):
+        """Measure the static scene to set the motion threshold and noise floor.
+
+        Grabs five frames while the camera is still.
+
+        Returns:
+            None.
+
+        Raises:
+            CalibrationError: if the scene has too few keypoints (under 100) or too few static matches (under 3).
+
+        Side effects: sleeps between frames; sets motion_thr, ignore_frac, noise and start_frame; logs a warning when static jitter exceeds 0.5% of the frame.
+        """
         frames = [self.grab()]
         for _ in range(4):
             self.clock.sleep(self.o.poll_interval)
@@ -815,6 +1526,16 @@ class Calibrator:
         stale: they never count as evidence of stillness. Outcome (Settled.state): 'settled',
         'no_onset' (fresh frames never moved), 'no_fresh_frame' (no frame captured after the
         command) or 'unsettled' (still moving at max_settle).
+
+        Args:
+            t_cmd: time the command was sent, in the clock's time base (float).
+            prev_small: thumbnail taken before the command (numpy.ndarray).
+            sample_status: if True, sample the MoveStatus once during the wait (bool).
+
+        Returns:
+            Settled with onset and settle times relative to t_cmd, the last frame and thumbnail, a timed_out flag and the state.
+
+        Side effects: sleeps, grabs frames, optionally sends GetStatus and records the MoveStatus in movestatus_seen.
         """
         first = last = None
         ms = None
@@ -854,6 +1575,20 @@ class Calibrator:
 
     # ----- one relative move + measurement
     def do_move(self, phase, axis, d, step, rep):
+        """Send one relative move, wait for it to settle and measure the resulting shift.
+
+        Args:
+            phase: phase name the record belongs to (str).
+            axis: 'pan' or 'tilt' (str).
+            d: direction, +1 or -1 (int).
+            step: generic magnitude (float).
+            rep: repeat index (int).
+
+        Returns:
+            tuple (Rec, OnvifFault or None): the record (status ok, rejected, ignored or failed) and the fault when the camera rejected the move.
+
+        Side effects: grabs frames, sends GetStatus and RelativeMove, sleeps while settling, logs; the camera moves.
+        """
         rec = Rec(phase, axis, d, step, rep)
         g = d * step
         before = self.grab()
@@ -897,6 +1632,24 @@ class Calibrator:
 
     # ----- ladders
     def measure_axes(self, phase, ref):
+        """Run the step ladder for both axes in one phase.
+
+        Steps ascend, each repeated in both directions with drift control after each repeat. A step ends the
+        ladder early when FOV 1.0 is reached or when frames stop overlapping after smaller steps measured fine.
+
+        Args:
+            phase: phase name, e.g. 'main' or 'zoom:<level>' (str).
+            ref: reference frame for drift control (numpy.ndarray).
+
+        Returns:
+            list of Rec: the records of this phase.
+
+        Raises:
+            CalibrationError: on a real measurement failure (refuses larger steps).
+            _RelativeUnsupported: if the camera does not support RelativeMove and nothing measured successfully.
+
+        Side effects: sets active_phase, appends to phases and recs, moves the camera, logs.
+        """
         self.active_phase = phase
         recs = self.phases.setdefault(phase, [])
         for axis in AXES:
@@ -938,12 +1691,36 @@ class Calibrator:
         return recs
 
     def undo_move(self, axis, d, step):
-        """Blind opposite move of the same size after a measurement that lost frame overlap."""
+        """Blind opposite move of the same size after a measurement that lost frame overlap.
+
+        Args:
+            axis: 'pan' or 'tilt' (str).
+            d: direction of the move being undone, +1 or -1 (int).
+            step: generic magnitude of that move (float).
+
+        Returns:
+            None.
+
+        Side effects: sends RelativeMove and sleeps max_settle; the camera moves.
+        """
         g = -d * step
         self.client.relative_move(g if axis == 'pan' else 0.0, g if axis == 'tilt' else 0.0)
         self.clock.sleep(self.o.max_settle)
 
     def drift_control(self, ref):
+        """Check the view against a reference and correct it if it drifted too far.
+
+        Args:
+            ref: reference frame (numpy.ndarray).
+
+        Returns:
+            None.
+
+        Raises:
+            CalibrationError: if the overlap with the reference is lost.
+
+        Side effects: grabs a frame; above drift_limit it runs visual_return (camera moves) and logs.
+        """
         sh = estimate_shift(ref, self.grab())
         if sh is None:
             raise CalibrationError('Drift check lost overlap; refusing further movement')
@@ -953,6 +1730,20 @@ class Calibrator:
 
     # ----- continuous mode
     def measure_continuous(self, phase='cont'):
+        """Measure how far the picture moves for timed ContinuousMove pulses.
+
+        Args:
+            phase: phase name (str); currently unused.
+
+        Returns:
+            None.
+
+        Raises:
+            CalibrationError: if a pulse cannot be measured.
+
+        Side effects: sets cont_used, appends (duration, signed FOV, direction) to cont_points, sends ContinuousMove and Stop,
+        runs drift control against the start frame, sleeps; the camera moves.
+        """
         v = min(self.o.cont_velocity, self.o.max_step)
         self.cont_used = True
         for axis in AXES:
@@ -977,6 +1768,15 @@ class Calibrator:
                     self.drift_control(self.start_frame)
 
     def fit_continuous(self):
+        """Fit a linear rate and latency per axis from the continuous pulse points.
+
+        Each direction needs at least 6 points over at least 3 durations, a consistent sign, a positive finite rate, a small
+        non-negative latency and a fit within tolerance, including the held-out last point. Both directions must agree on
+        sign, rate (within 15%) and latency (within 0.15 s).
+
+        Returns:
+            dict: axis -> {sign, rate (FOV per second), latency (seconds), points, direction_fits}; axes without a valid fit are omitted.
+        """
         res = {}
         for axis in AXES:
             pts = self.cont_points[axis]
@@ -1014,7 +1814,19 @@ class Calibrator:
 
     # ----- return home
     def visual_return(self, ref, iterations, tol, label):
-        """Closed-loop: small moves until the feature-matched offset to `ref` is below `tol` of the frame."""
+        """Closed-loop: small moves until the feature-matched offset to `ref` is below `tol` of the frame.
+
+        Args:
+            ref: reference frame to return to (numpy.ndarray).
+            iterations: maximum correction moves (int).
+            tol: stop when the residual shift is below this fraction of the frame (float).
+            label: name stored in the returned info (str).
+
+        Returns:
+            dict with label, iterations, residual, note and (when measured) residual_fx / residual_fy; also appended to return_info['visual'].
+
+        Side effects: grabs frames, sends RelativeMove or continuous pulses, sleeps; the camera moves.
+        """
         model = self.model()
         info = {'label': label, 'iterations': 0, 'residual': None, 'note': ''}
         for i in range(iterations + 1):
@@ -1048,6 +1860,16 @@ class Calibrator:
         return info
 
     def _pulse_return(self, need):
+        """Correct the view with timed continuous pulses (continuous mode return).
+
+        Args:
+            need: wanted FOV change per axis, (pan, tilt) (sequence of float).
+
+        Returns:
+            bool: True if at least one pulse was sent; False if no axis needed or allowed a correction.
+
+        Side effects: sends ContinuousMove and Stop, sleeps, consumes return_budget_s; the camera moves.
+        """
         fit = self.fit_continuous()
         did = False
         for axis, fov in zip(AXES, need):
@@ -1069,6 +1891,16 @@ class Calibrator:
         return did
 
     def return_home(self):
+        """Stop the camera and bring it back to the start view, recording what was confirmed.
+
+        Runs from `finally` so it must never raise. Stop and the return command are independent and do not depend on frame
+        acquisition. Sends nothing if authentication was aborted.
+
+        Returns:
+            None. Results are stored in return_info (method, stop_confirmed, home_confirmed, residual_frac, error fields).
+
+        Side effects: sends Stop, GotoPreset or AbsoluteMove, sleeps max_settle, runs the visual return when enabled; the camera moves; resets active_phase to 'main'.
+        """
         info = self.return_info
         if self.client.blocked:
             info['method'] = 'none (authentication aborted; sent nothing further)'
@@ -1116,6 +1948,18 @@ class Calibrator:
 
     # ----- orchestration
     def run(self):
+        """Run the whole calibration: preflight, baseline, measurements, then always return home.
+
+        Returns:
+            None. Results are read afterwards via result() and the stored records.
+
+        Raises:
+            CalibrationError: on measurement or setup failure, including RelativeMove unsupported in forced native mode.
+            AuthAbort: if authentication is rejected.
+
+        Side effects: moves the camera unless dry_run; picks the mode (auto selects native when relative spaces exist or continuous is unavailable);
+        may fall back from native to continuous mode; stores any failure in `error`; return_home runs in `finally`.
+        """
         self.preflight()
         self.baseline()
         if self.o.dry_run:
@@ -1150,6 +1994,17 @@ class Calibrator:
             self.return_home()
 
     def measure_zoom_levels(self):
+        """Measure the step ladder at each requested absolute zoom level.
+
+        Returns:
+            None.
+
+        Raises:
+            CalibrationError: if the camera reports no zoom Position or a requested zoom was not achieved.
+
+        Side effects: moves the camera with AbsoluteMove, runs measure_axes and a visual return per level, stores records in phases['zoom:<level>']
+        (a level equal to the current zoom reuses the main records).
+        """
         st = self.start_status
         if st is None or st.zoom is None:
             raise CalibrationError('Camera reports no zoom Position; cannot calibrate zoom levels')
@@ -1172,6 +2027,14 @@ class Calibrator:
 
     # ----- results
     def result(self):
+        """Build the calibration config fragment from the measurements.
+
+        Returns:
+            tuple (frag, axes, cont): frag is the normalised config dict (calibration, move_status, relative_mode and optionally continuous)
+            or None when an axis is incomplete or normalisation fails (report-only); axes maps axis -> build_axis result; cont is the fit_continuous result.
+
+        Side effects: logs when the result is report-only.
+        """
         main = self.phases.get('main', [])
         axes = {a: build_axis(a, [r for r in main if r.axis == a], self.o.spread_threshold, self.o.noisy_step_limit) for a in AXES}
         cont = self.fit_continuous() if self.o.measure_continuous else {}
@@ -1240,6 +2103,12 @@ class Calibrator:
         return frag, axes, cont
 
     def position_report(self):
+        """Compare camera-reported Position changes with measured FOV per axis.
+
+        Returns:
+            dict: axis -> {changes: False[, note]} when Position is missing or never changed, else {changes: True, position_per_fov,
+            correlation, correlation_evidence, note}.
+        """
         out = {}
         for a in AXES:
             pts = [(r.pos_delta, r.fov) for r in self.phases.get('main', []) if r.axis == a and r.status == 'ok' and r.pos_delta is not None]
@@ -1258,17 +2127,50 @@ class Calibrator:
 
 
 class _RelativeUnsupported(Exception):
+    """Internal signal that the camera does not support RelativeMove.
+
+    Attributes:
+        fault: the OnvifFault that revealed it.
+    """
     def __init__(self, fault):
+        """Store the fault.
+
+        Args:
+            fault: the OnvifFault reporting the unsupported operation.
+
+        Returns:
+            None.
+        """
         Exception.__init__(self, str(fault))
         self.fault = fault
 
 
 def _f(v):
+    """Format an optional number for logs and reports.
+
+    Args:
+        v: value in seconds, or None (float or None).
+
+    Returns:
+        str: '-' for None, else the value with two decimals.
+    """
     return '-' if v is None else '%.2f' % v
 
 
 # --------------------------------------------------------------------------- report
 def build_report(cal, frag, axes, cont, args_summary):
+    """Assemble the full machine-readable report of a run.
+
+    Args:
+        cal: the finished Calibrator.
+        frag: config fragment from Calibrator.result, or None.
+        axes: per-axis build_axis results (dict).
+        cont: continuous fit results (dict).
+        args_summary: run settings to embed (dict).
+
+    Returns:
+        dict with settings, mode, noise, per-axis facts, continuous fit, position report, settle statistics, return info, error, commands_sent, config_fragment and measurements.
+    """
     pos = cal.position_report()
     rows = []
     for key, recs in cal.phases.items():
@@ -1294,6 +2196,14 @@ def build_report(cal, frag, axes, cont, args_summary):
 
 
 def markdown_report(rep):
+    """Render the report dict as Markdown.
+
+    Args:
+        rep: report dict from build_report.
+
+    Returns:
+        str: Markdown text ending with a newline.
+    """
     L = ['# Calibration report', '']
     L.append('Mode: **%s**. Residual after return: **%s**. Return method: %s.' % (
         rep['mode'], _pct(rep['return'].get('residual_frac')), rep['return'].get('method', 'n/a')))
@@ -1335,11 +2245,30 @@ def markdown_report(rep):
 
 
 def _pct(v):
+    """Format an optional fraction as a percentage of the frame.
+
+    Args:
+        v: fraction of the frame, or None (float or None).
+
+    Returns:
+        str: 'n/a' for None, else e.g. '1.25% of frame'.
+    """
     return 'n/a' if v is None else '%.2f%% of frame' % (v * 100)
 
 
 # --------------------------------------------------------------------------- CLI
 def parse_args(argv=None):
+    """Parse the command-line arguments.
+
+    Args:
+        argv: argument list; sys.argv[1:] when None (list of str or None).
+
+    Returns:
+        argparse.Namespace with the parsed options.
+
+    Raises:
+        SystemExit: on invalid or missing arguments (argparse behaviour).
+    """
     ap = argparse.ArgumentParser(description='Measure an ONVIF PTZ camera and write calibration for ptz4frigate.')
     ap.add_argument('--onvif-url', required=True, help='camera ONVIF service URL (e.g. http://192.0.2.10:2020/onvif/service)')
     ap.add_argument('--user', required=True)
@@ -1375,7 +2304,26 @@ def parse_args(argv=None):
 
 
 def run(args, clock=None, source=None, log=None):
-    """Returns (exit_code, report). `source`/`clock` are injectable for tests."""
+    """Run a calibration from parsed arguments and write the outputs.
+
+    `source` and `clock` are injectable for tests.
+
+    Args:
+        args: parsed arguments from parse_args (argparse.Namespace).
+        clock: clock with now()/sleep(); a RealClock when None.
+        source: FrameSource; built from the arguments when None.
+        log: callable taking log arguments; prints to stderr when None.
+
+    Returns:
+        tuple (exit_code, report): exit code 0 on success, 1 on error or unconfirmed return, 3 on an auth failure;
+        report is the full report dict, or a short dry-run summary dict when dry_run is set.
+
+    Raises:
+        SystemExit: if the password variable is unset, an option is invalid, or --profile auto finds no profile.
+
+    Side effects: reads the camera password from the environment, talks to the camera, moves it unless dry_run, closes the source,
+    and (not for dry runs) writes the config fragment (only when the run succeeded and a fragment exists) plus <prefix>.json and <prefix>.md reports.
+    """
     log = log or (lambda *a: print(*a, file=sys.stderr, flush=True))
     clock = clock or RealClock()
     password = os.environ.get(args.password_env)
@@ -1445,6 +2393,19 @@ def run(args, clock=None, source=None, log=None):
 
 
 def main(argv=None):
+    """Command-line entry point.
+
+    Args:
+        argv: argument list; sys.argv[1:] when None (list of str or None).
+
+    Returns:
+        None; never returns normally.
+
+    Raises:
+        SystemExit: always, with the exit code from run().
+
+    Side effects: see run().
+    """
     code, _ = run(parse_args(argv))
     sys.exit(code)
 

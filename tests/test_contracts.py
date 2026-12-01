@@ -12,6 +12,18 @@ from tests.support.transport import SimulatorTransport
 
 
 def runtime(fragment, mode=None):
+    """Build a writable proxy from an independent copy of a calibration artifact.
+
+    Args:
+        fragment: dict containing the calibration configuration to copy.
+        mode: str relative movement mode override, or None to retain the artifact mode.
+
+    Returns:
+        p.Proxy configured for a simulator endpoint with fixed test credentials.
+
+    Raises:
+        ValueError: If the copied configuration is invalid.
+    """
     cfg = json.loads(json.dumps(fragment))
     cfg['read_only'] = False
     if mode:
@@ -20,7 +32,9 @@ def runtime(fragment, mode=None):
 
 
 class Contracts(unittest.TestCase):
+    """Verify calibration artifacts satisfy runtime motion and validation contracts."""
     def test_generated_native_and_continuous_displacement(self):
+        """Ensure generated native and continuous calibrations produce requested signed displacements."""
         cfg = s.SimConfig(pan_inverted=True, tilt_inverted=True, cont_latency=0.25,
                           pan_noise=(0, 0), tilt_noise=(0, 0))
         r = run_sim('contract', cfg, steps=(0.05, 0.1, 0.2), repeats=2, measure_continuous=True)
@@ -48,6 +62,7 @@ class Contracts(unittest.TestCase):
                 self.assertAlmostEqual(2 * tilt, target[1], delta=0.025, msg=mode + ' tilt')
 
     def test_partial_continuous_artifact_is_runtime_valid(self):
+        """Ensure any emitted partial continuous calibration is accepted by the runtime."""
         clock = c.VirtualClock()
         cal = c.Calibrator(None, None, c.Options(measure_continuous=True), clock)
         cal.mode = 'continuous'
@@ -57,6 +72,7 @@ class Contracts(unittest.TestCase):
             runtime(fragment)
 
     def test_zoom_direction_cannot_cross_zero(self):
+        """Reject continuous calibration rates that reverse direction across zoom levels."""
         cfg = json.loads(Path('tests/fixtures/config.json').read_text())
         cfg.update(relative_mode='continuous', continuous={'pan_velocity': .2, 'tilt_velocity': .2,
                    'pan_units_per_second': .1, 'tilt_units_per_second': .1})
@@ -67,6 +83,7 @@ class Contracts(unittest.TestCase):
             p.validate_config(cfg)
 
     def test_start_delay_is_added(self):
+        """Include startup latency in each axis pulse duration."""
         cfg = json.loads(Path('tests/fixtures/config.json').read_text())
         cfg.update(relative_mode='continuous', continuous={'pan_velocity': .2, 'tilt_velocity': .2,
                    'pan_units_per_second': .1, 'tilt_units_per_second': .2, 'latency_s': .25})

@@ -12,12 +12,40 @@ PULSE_DEFAULTS = dict(min_pulse_s=0.05, max_pulse_s=5.0)
 
 
 def obj(value, keys, name):
+    """Check that a value is a plain dict whose keys are all allowed.
+
+    Args:
+        value: object to check; must be exactly a dict.
+        keys: iterable of permitted key names.
+        name: label used in the error message.
+
+    Returns:
+        The same dict, unchanged.
+
+    Raises:
+        ValueError: if value is not a dict or has a key outside keys.
+    """
     if type(value) is not dict or set(value) - set(keys):
         raise ValueError('Invalid keys or object: ' + name)
     return value
 
 
 def numeric(value, name, low=0, high=float('inf'), positive=False):
+    """Validate a finite JSON number within a range and return it as a float.
+
+    Args:
+        value: candidate; must be an int or float (not bool) and finite.
+        name: label used in error messages.
+        low: inclusive lower bound (default 0).
+        high: inclusive upper bound (default infinity).
+        positive: if True, zero is rejected as well.
+
+    Returns:
+        float value.
+
+    Raises:
+        ValueError: if value is not a finite number or lies out of range.
+    """
     if type(value) not in (int, float) or not math.isfinite(value):
         raise ValueError('Expected finite JSON number: ' + name)
     value = float(value)
@@ -27,12 +55,36 @@ def numeric(value, name, low=0, high=float('inf'), positive=False):
 
 
 def boolean(value, name):
+    """Check that a value is a real boolean.
+
+    Args:
+        value: candidate; must be exactly a bool (ints are rejected).
+        name: label used in the error message.
+
+    Returns:
+        The same bool.
+
+    Raises:
+        ValueError: if value is not a bool.
+    """
     if type(value) is not bool:
         raise ValueError('Expected boolean: ' + name)
     return value
 
 
 def axis_model(raw):
+    """Validate one v2 axis calibration object and fill in defaults.
+
+    Args:
+        raw: dict with optional keys invert, k, deadband_fov, minimum_generic_step and table
+            (a list of [fov, generic] pairs in -1..1 that must share signs, increase and include [0, 0]).
+
+    Returns:
+        New dict with all AXIS_DEFAULTS keys populated and values coerced (numbers to float).
+
+    Raises:
+        ValueError: if keys, types, ranges or the table shape are invalid.
+    """
     obj(raw, AXIS_DEFAULTS, 'axis')
     a = {**copy.deepcopy(AXIS_DEFAULTS), **raw}
     a['invert'] = boolean(a['invert'], 'invert')
@@ -57,6 +109,17 @@ def axis_model(raw):
 
 
 def continuous_axis(raw):
+    """Validate one axis of the continuous-move model.
+
+    Args:
+        raw: dict with required fov_per_second and optional velocity (default 0.5) and offset_s (default 0).
+
+    Returns:
+        dict with float velocity, fov_per_second and offset_s.
+
+    Raises:
+        ValueError: if keys are unknown, fov_per_second is missing or a value is out of range.
+    """
     obj(raw, ('velocity', 'fov_per_second', 'offset_s'), 'continuous axis')
     if 'fov_per_second' not in raw:
         raise ValueError('Missing fov_per_second')
@@ -74,6 +137,18 @@ def migrate_v1(raw):
     obj(cal, (*AXES, 'zoom_levels'), 'calibration')
     directions = {}
     def migrate_axis(a):
+        """Convert one v1 axis object to the v2 axis shape.
+
+        Args:
+            a: v1 axis dict with optional k, deadband, minimum_step and table.
+
+        Returns:
+            v2 axis dict; a negative k or a table with opposite-signed pairs becomes invert=True, and table
+            generic values are sign-flipped when inverted.
+
+        Raises:
+            ValueError: if keys are unknown or the table signs conflict.
+        """
         obj(a, ('k', 'deadband', 'minimum_step', 'table'), 'v1 axis')
         table = a.get('table', [])
         k = numeric(a.get('k', 1), 'k', -float('inf'))
@@ -133,6 +208,18 @@ def migrate_v1(raw):
 
 
 def normalize(raw):
+    """Validate a v1 or v2 config and return it as a fully defaulted v2 config.
+
+    Args:
+        raw: config dict; version 1 (or absent) is migrated first, version 2 is deep-copied.
+
+    Returns:
+        New normalized v2 config dict (read_only, relative_mode, strip_speed, calibration with zoom_levels,
+        move_status and, if present, continuous); the input is not modified.
+
+    Raises:
+        ValueError: if the config is not an object, the version is unsupported or any section is invalid.
+    """
     if type(raw) is not dict:
         raise ValueError('Expected config object')
     version = raw.get('version', 1)
@@ -206,6 +293,14 @@ def runtime_legacy(cfg):
     """Private adapter for the existing wire implementation; input is normalized v2."""
     out = copy.deepcopy(cfg)
     def axis(a):
+        """Convert a v2 axis dict to the legacy axis shape.
+
+        Args:
+            a: normalized v2 axis dict.
+
+        Returns:
+            Legacy dict (k, deadband, minimum_step, table) with the sign folded back into k and table.
+        """
         return dict(k=-a['k'] if a['invert'] else a['k'], deadband=a['deadband_fov'],
                     minimum_step=a['minimum_generic_step'],
                     table=[[x, -y if a['invert'] else y] for x, y in a['table']])

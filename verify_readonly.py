@@ -8,6 +8,28 @@ import proxy as p
 
 
 def main():
+    """Verify the local proxy with exactly five read-only SOAP requests on success.
+
+    Stop immediately on any error without retrying. Check capabilities, profiles,
+    configuration options, presets, and status for profile_1, including public
+    address rewriting, FOV support, and the Position.PanTilt required by Frigate.
+
+    Returns:
+        None.
+
+    Raises:
+        KeyError: if PROXY_USER, PROXY_PASSWORD, or PUBLIC_URL is missing.
+        RuntimeError: if the PTZ configuration is missing or a SOAP fault arrives.
+        AssertionError: if a required address, translation space, or position fails validation.
+        urllib.error.URLError: if a request fails, including HTTP errors.
+        OSError: if a network operation fails or times out.
+        ValueError: if a response contains unsafe XML.
+        ET.ParseError: if a response is not well-formed XML.
+
+    Side effects:
+        Read environment settings, send authenticated requests to localhost port
+        8899 with a 15-second timeout, and print status and verification results.
+    """
     device = 'http://www.onvif.org/ver10/device/wsdl'
     media = 'http://www.onvif.org/ver10/media/wsdl'
     calls = [('GetCapabilities', device), ('GetProfiles', media), ('GetConfigurationOptions', p.PTZ), ('GetPresets', p.PTZ), ('GetStatus', p.PTZ)]

@@ -48,6 +48,35 @@ C500_TILT = [(0.0, 0.0), (0.02, 0.0122), (0.1, 0.0493), (0.2, 0.1475)]
 
 @dataclass
 class SimConfig:
+    """Hold every tunable behaviour of the simulated camera.
+
+Attributes (all dataclass fields, with defaults):
+    width, height: snapshot size in pixels (int).
+    pan_curve, tilt_curve: ascending [(|generic|, shift), ...] calibration pairs; shift is a fraction of the frame width / height.
+    pan_inverted, tilt_inverted: flip the content direction of that axis (bool).
+    pan_asym, tilt_asym: scale for (+generic, -generic) moves (tuple of float).
+    pan_noise, tilt_noise: (relative sigma, absolute sigma in frame fractions) repeatability noise.
+    min_step: nonzero |generic| below this is refused with ter:InvalidArgVal (float).
+    onset_delay: seconds from command to motion start (float).
+    settle_base, settle_per_unit: motion duration is base + per_unit * |generic| (seconds).
+    move_status: 'unknown' | 'real' | 'missing', the MoveStatus flavour reported by GetStatus.
+    zoom, zoom_max: whether zoom exists and the magnification at zoom position 1.0.
+    relative_move: False makes a camera that only does ContinuousMove (bool).
+    cont_rate: frame fractions per second at velocity 1.0 for (pan, tilt).
+    cont_latency: seconds before a continuous move starts (float).
+    pos_k: Position units per wide-frame fraction for (pan, tilt).
+    tilt_position_dead: tilt Position never changes (dead-reckoned junk) (bool).
+    user, password: WS-Security credentials the sim accepts.
+    presets: tokens of the presets the camera reports (tuple of str).
+    seed, scene_seed: random seeds for move noise / frame noise and for the scene (int).
+    frame_noise: sigma of per-frame pixel noise; 0 disables it (float).
+    frame_delay: frames show the scene as it was this many seconds ago (float).
+    cont_stop_coast: seconds a Stop (or Timeout) takes to bring a continuous move to rest (float).
+    position_mode: 'true' | 'dead_reckoned' (Position integrates commands, not motion).
+    dr_gain: dead reckoning, Position units per generic unit commanded for (pan, tilt).
+    pan_to_tilt_coupling: a pan move also shifts the picture vertically by this fraction of the pan shift (float).
+    lockout: after one bad login every request is refused (bool).
+    """
     width: int = 640
     height: int = 360
     pan_curve: List[Tuple[float, float]] = field(default_factory=lambda: list(C500_PAN))
@@ -90,7 +119,19 @@ BIG_W, BIG_H = 4096, 2560
 
 
 def make_scene(seed):
-    """Large textured scene: colour blobs, many shapes and some text. ORB-friendly."""
+    """Build (or load from cache) the large textured scene the sim camera looks at.
+
+    The scene is made of colour blobs, many shapes and some text, so it is ORB-friendly.
+
+    Args:
+        seed: int random seed; the scene is deterministic per seed.
+
+    Returns:
+        numpy uint8 BGR array of shape (BIG_H, BIG_W, 3), shared (not copied) between callers.
+
+    Side effects: memoises the scene in the module cache under a lock; reads and writes a .npy copy in the temp
+        dir (generating takes seconds), ignoring OS errors on both.
+    """
     with _SCENE_LOCK:
         if seed in _SCENES:
             return _SCENES[seed]
@@ -135,7 +176,20 @@ _NOISE: Dict[tuple, tuple] = {}
 
 
 def noise_bank(width, height, sigma, frames=8):
-    """Shared (positive, negative) uint8 noise frames: drawing them per camera costs seconds."""
+    """Return shared noise frames, since drawing them per camera costs seconds.
+
+    Args:
+        width: int frame width in pixels.
+        height: int frame height in pixels.
+        sigma: float standard deviation of the Gaussian noise.
+        frames: int number of noise frames to generate (default 8).
+
+    Returns:
+        Tuple (positive, negative) of lists of uint8 3-channel frames; the positive list holds the clipped
+        positive part of the noise and the negative list the clipped negated part.
+
+    Side effects: caches the result per (width, height, sigma) in a module-level dict.
+    """
     key = (width, height, sigma)
     if key not in _NOISE:
         n = np.rint(np.random.RandomState(4242).randn(frames, height, width) * sigma)
@@ -146,9 +200,30 @@ def noise_bank(width, height, sigma, frames=8):
 
 
 class Axis:
-    """One scalar axis with smooth-step moves or an open-ended continuous run."""
+    """One scalar axis with smooth-step moves or an open-ended continuous run.
+
+    Attributes:
+        mode: 'ease' (smooth-step to target) or 'cont' (constant rate until stopped).
+        p0: position when the current move began.
+        target: end position of an ease move.
+        t0, t1: start and end times of the current move.
+        rate: continuous rate in position units per second.
+        stop_t: continuous only, when Stop / Timeout arrived (None while running).
+        coast: continuous only, keeps moving this long after stop_t (stop dynamics).
+
+    Args:
+        p0: float initial position (default 0.0).
+    """
 
     def __init__(self, p0=0.0):
+        """Create an idle axis resting at a position.
+
+        Args:
+            p0: float initial position (default 0.0).
+
+        Returns:
+            None.
+        """
         self.mode, self.p0, self.target = 'ease', p0, p0
         self.t0 = self.t1 = 0.0
         self.rate = 0.0
@@ -156,6 +231,15 @@ class Axis:
         self.coast = 0.0     # continuous: keeps moving this long after stop_t (stop dynamics)
 
     def pos(self, t):
+        """Return the axis position at a time.
+
+        Args:
+            t: float time in clock seconds.
+
+        Returns:
+            float position: p0 before the move starts, the smooth-step interpolation (ease mode) or
+            p0 + rate * elapsed (cont mode, elapsed capped at the stop time plus coast).
+        """
         if self.mode == 'ease':
             if t <= self.t0:
                 return self.p0
@@ -168,24 +252,73 @@ class Axis:
         return self.p0 + self.rate * (min(t, self.end()) - self.t0)
 
     def end(self):
+        """Return the time at which a continuous run ends.
+
+        Returns:
+            float stop_t + coast, or infinity while no stop has been received.
+        """
         return float('inf') if self.stop_t is None else self.stop_t + self.coast
 
     def final(self, t):
+        """Return where the axis will rest or is now.
+
+        Args:
+            t: float time in clock seconds.
+
+        Returns:
+            float target for an ease move, otherwise the current position at t.
+        """
         return self.target if self.mode == 'ease' else self.pos(t)
 
     def moving(self, t):
+        """Tell whether the axis is in motion at a time.
+
+        Args:
+            t: float time in clock seconds.
+
+        Returns:
+            bool True if inside an ease move's (t0, t1) window or before a continuous run ends.
+        """
         if self.mode == 'ease':
             return self.t0 < t < self.t1
         return t < self.end()
 
     def move_to(self, now, target, onset, dur):
+        """Start a smooth-step move from the current position to a target.
+
+        Args:
+            now: float current time in seconds.
+            target: float destination position.
+            onset: float seconds before motion begins.
+            dur: float move duration in seconds (floored at 1e-6).
+
+        Returns:
+            None.
+
+        Side effects: switches the axis to ease mode and overwrites p0, target, t0 and t1.
+        """
         self.p0 = self.pos(now)
         self.mode, self.target = 'ease', target
         self.t0 = now + onset
         self.t1 = self.t0 + max(dur, 1e-6)
 
     def start_cont(self, now, rate, latency, timeout=None, coast=0.0):
-        """Open-ended run; `timeout` (camera-side, from receipt) schedules the stop by itself."""
+        """Start an open-ended run at a constant rate; `timeout` (camera-side, from receipt) schedules the stop by itself.
+
+        Args:
+            now: float current time in seconds.
+            rate: float position units per second (signed).
+            latency: float seconds before motion begins.
+            timeout: float seconds from receipt after which the run stops by itself, or None for no timeout.
+            coast: float seconds the axis keeps moving after the stop time (default 0.0).
+
+        Returns:
+            None.
+
+        Side effects: mutates the axis. If it is already running continuously at the same rate, only the stop
+            time is updated (another axis' update: the motor is not restarted); otherwise the run restarts
+            from the current position.
+        """
         self.coast = coast
         if self.mode == 'cont' and self.rate == rate and self.moving(now):
             self.stop_t = None if timeout is None else now + timeout   # another axis' update: motor not restarted
@@ -196,6 +329,19 @@ class Axis:
         self.t0 = now + latency
 
     def stop(self, now, coast=0.0):
+        """Stop the axis, either immediately or by decelerating for a coast time.
+
+        Args:
+            now: float current time in seconds.
+            coast: float seconds a running continuous move keeps its rate after the stop (default 0.0).
+
+        Returns:
+            None.
+
+        Side effects: with coast > 0 on a running continuous move it records stop_t and coast (the axis
+            decelerates, keeping its rate, for `coast` seconds); otherwise it freezes in ease mode at the
+            current position.
+        """
         if self.mode == 'cont' and self.moving(now) and (self.stop_t is None or now < self.stop_t) and coast > 0:
             self.stop_t, self.coast = now, coast   # decelerates (keeps its rate) for `coast` seconds
             return
@@ -205,7 +351,15 @@ class Axis:
 
 
 def curve_value(table, g):
-    """Piecewise-linear |generic| -> shift; linear extrapolation past the last point."""
+    """Map a command magnitude to an image shift with a piecewise-linear table; linear extrapolation past the last point.
+
+    Args:
+        table: ascending [(|generic|, shift), ...] pairs, at least 2 entries.
+        g: float generic command; only its absolute value is used.
+
+    Returns:
+        float shift (fraction of the frame) interpolated from the table, or extrapolated along the last segment.
+    """
     g = abs(g)
     for (x0, y0), (x1, y1) in zip(table, table[1:]):
         if g <= x1:
@@ -215,7 +369,17 @@ def curve_value(table, g):
 
 
 def verify_wsse(root, user, password):
-    """Independent WS-Security UsernameToken PasswordDigest check (SHA-1 of nonce + created + password)."""
+    """Check a WS-Security UsernameToken PasswordDigest independently (SHA-1 of nonce + created + password).
+
+    Args:
+        root: parsed SOAP envelope root element (ElementTree).
+        user: str expected username.
+        password: str expected password.
+
+    Returns:
+        bool True if the first UsernameToken is complete and its username and digest match, else False
+        (also False when any token element is missing or the nonce is not valid base64).
+    """
     ns = root.tag[1:].split('}')[0]
     tokens = root.findall(f'./{{{ns}}}Header/{{{p.WSSE}}}Security/{{{p.WSSE}}}UsernameToken')
     try:
@@ -231,15 +395,48 @@ def verify_wsse(root, user, password):
 
 
 class SimFault(Exception):
+    """Signal a SOAP fault that the simulated camera should return to the client.
+
+    Attributes:
+        code: SOAP fault code string ('Sender' or 'Receiver').
+        subcodes: list of subcode strings such as 'ter:InvalidArgVal'.
+        reason: human-readable reason text.
+        http: HTTP status to answer with.
+
+    Args:
+        code: str SOAP fault code.
+        subcodes: list of str nested subcodes, outermost first.
+        reason: str reason text.
+        http: int HTTP status (default 400).
+    """
     def __init__(self, code, subcodes, reason, http=400):
+        """Create a fault carrying its SOAP code, subcodes, reason and HTTP status.
+
+        Args:
+            code: str SOAP fault code.
+            subcodes: list of str nested subcodes, outermost first.
+            reason: str reason text, also used as the exception message.
+            http: int HTTP status (default 400).
+
+        Returns:
+            None.
+        """
         Exception.__init__(self, reason)
         self.code, self.subcodes, self.reason, self.http = code, subcodes, reason, http
 
 
 def c500_profile(**overrides):
-    """Regression profile of the real Tapo C500 (examples/tapo-c500-NOTES.md): tilt inverted with a noisy
-    plateau of about 0.016 FOV for generic steps up to 0.05, upward moves weaker than downward ones, and pan
-    moves that drag the picture vertically a little."""
+    """Build the regression SimConfig of the real Tapo C500 (examples/tapo-c500-NOTES.md).
+
+    Tilt is inverted with a noisy plateau of about 0.016 FOV for generic steps up to 0.05, upward moves are
+    weaker than downward ones, and pan moves drag the picture vertically a little.
+
+    Args:
+        **overrides: SimConfig field values that replace the profile's settings.
+
+    Returns:
+        SimConfig with the C500 settings plus the overrides.
+    """
     cfg = dict(tilt_inverted=True,
                tilt_curve=[(0.0, 0.0), (0.015, 0.0081), (0.02, 0.0082), (0.05, 0.0083), (0.1, 0.0427), (0.2, 0.1436), (0.3, 0.2509)],
                tilt_noise=(0.04, 0.004), tilt_asym=(1.0, 0.85), pan_to_tilt_coupling=0.03, settle_base=1.8, settle_per_unit=3.0)
@@ -248,7 +445,39 @@ def c500_profile(**overrides):
 
 
 class SimCamera:
+    """Simulated ONVIF PTZ camera: physics, rendering and SOAP operation handlers.
+
+    Attributes:
+        cfg: SimConfig in use.
+        clock: clock object providing now().
+        pan, tilt, zoom: Axis instances.
+        scene: the large scene image the camera views.
+        home: (pan, tilt, zoom) position GotoPreset returns to.
+        lock: RLock guarding request handling and frame noise.
+        ops: list of (time, op) for every request parsed.
+        commands: list of (time, op) for motion commands.
+        forbidden: names of forbidden operations received.
+        auth_failures, locked, requests_total: authentication and request counters / lockout flag.
+        snapshot_url: URL reported by GetSnapshotUri (set by SimServer).
+        capture_time: time of the last rendered frame.
+        dr, dr_runs: dead-reckoned Position totals and in-flight continuous runs.
+
+    Args:
+        cfg: SimConfig, or None for the defaults.
+        clock: clock with now(), or None for a RealClock.
+    """
     def __init__(self, cfg=None, clock=None):
+        """Create a camera at rest with empty logs.
+
+        Args:
+            cfg: SimConfig, or None for the defaults.
+            clock: clock with now(), or None for a RealClock.
+
+        Returns:
+            None.
+
+        Side effects: builds (or loads) the shared scene via make_scene.
+        """
         self.cfg = cfg or SimConfig()
         self.clock = clock or RealClock()
         self.rng = np.random.RandomState(self.cfg.seed)
@@ -271,12 +500,28 @@ class SimCamera:
 
     # ----- physics -----
     def mag(self, t=None):
+        """Return the zoom magnification at a time.
+
+        Args:
+            t: float time in clock seconds, or None for the clock's current time.
+
+        Returns:
+            float magnification, 1.0 at zoom position 0 up to cfg.zoom_max at zoom position 1.
+        """
         t = self.clock.now() if t is None else t
         return 1.0 + self.zoom.pos(t) * (self.cfg.zoom_max - 1.0)
 
     def true_shift(self, axis, generic, mag=1.0):
-        """Noise-free image shift of the image centre as a fraction of the frame, signed in the content direction
-        Frigate expects (+ = camera right/up)."""
+        """Return the noise-free image shift of the image centre as a fraction of the frame, signed in the content direction Frigate expects (+ = camera right/up).
+
+        Args:
+            axis: str 'pan' or 'tilt'.
+            generic: float generic command, signed.
+            mag: float zoom magnification multiplier (default 1.0).
+
+        Returns:
+            float signed shift; 0.0 when generic is 0. Uses the axis curve, asymmetry and inversion.
+        """
         c = self.cfg
         table, asym, inv = (c.pan_curve, c.pan_asym, c.pan_inverted) if axis == 'pan' else (c.tilt_curve, c.tilt_asym, c.tilt_inverted)
         if generic == 0:
@@ -285,22 +530,69 @@ class SimCamera:
         return math.copysign(mag_shift, generic) * (-1 if inv else 1)
 
     def true_fov(self, axis, generic, mag=1.0):
+        """Return the noise-free field-of-view change for a command.
+
+        Args:
+            axis: str 'pan' or 'tilt'.
+            generic: float generic command, signed.
+            mag: float zoom magnification multiplier (default 1.0).
+
+        Returns:
+            float FOV fraction, twice the true image shift.
+        """
         return 2.0 * self.true_shift(axis, generic, mag)
 
     def _noisy_shift(self, axis, generic):
+        """Return the image shift for a command with repeatability noise applied.
+
+        Args:
+            axis: str 'pan' or 'tilt'.
+            generic: float generic command, signed.
+
+        Returns:
+            float shift: the true shift scaled by relative noise plus absolute noise. The axis state is angular
+            (wide-frame units); zoom scales the image at render time.
+
+        Side effects: draws from the camera's move RNG.
+        """
         c = self.cfg
         rel, ab = c.pan_noise if axis == 'pan' else c.tilt_noise
         s = self.true_shift(axis, generic)   # axis state is angular (wide-frame units); zoom scales the image at render time
         return s * (1 + rel * self.rng.randn()) + ab * self.rng.randn()
 
     def settle_duration(self, gp, gt):
+        """Return how long a relative move takes to settle.
+
+        Args:
+            gp: float pan generic command.
+            gt: float tilt generic command.
+
+        Returns:
+            float seconds, settle_base + settle_per_unit * the larger absolute command.
+        """
         return self.cfg.settle_base + self.cfg.settle_per_unit * max(abs(gp), abs(gt))
 
     def state(self, t=None):
+        """Return the axis positions at a time.
+
+        Args:
+            t: float time in clock seconds, or None for the clock's current time.
+
+        Returns:
+            Tuple (pan, tilt, zoom) of float positions.
+        """
         t = self.clock.now() if t is None else t
         return self.pan.pos(t), self.tilt.pos(t), self.zoom.pos(t)
 
     def render(self):
+        """Render the camera's current view as a BGR frame.
+
+        Returns:
+            numpy uint8 array (height, width, 3): the scene warped by the pan/tilt/zoom state at
+            now - frame_delay, plus per-frame noise. The warp is cached while the state is unchanged.
+
+        Side effects: sets capture_time and updates the warp cache.
+        """
         c = self.cfg
         t = self.clock.now() - c.frame_delay
         self.capture_time = t
@@ -325,6 +617,17 @@ class SimCamera:
         return self._add_noise(frame)
 
     def _add_noise(self, frame):
+        """Add per-frame pixel noise to a rendered frame.
+
+        Args:
+            frame: numpy uint8 BGR frame.
+
+        Returns:
+            The frame with a randomly chosen shared noise frame added and subtracted, or the input unchanged
+            when cfg.frame_noise is 0.
+
+        Side effects: draws from the frame RNG under the camera lock.
+        """
         c = self.cfg
         if c.frame_noise:
             with self.lock:
@@ -334,15 +637,45 @@ class SimCamera:
         return frame
 
     def jpeg(self):
+        """Return the current view as a JPEG snapshot.
+
+        Returns:
+            bytes of a quality-92 JPEG of render().
+
+        Side effects: renders a frame (updates capture_time and the warp cache).
+        """
         ok, buf = cv2.imencode('.jpg', self.render(), [cv2.IMWRITE_JPEG_QUALITY, 92])
         return buf.tobytes()
 
     # ----- SOAP -----
     def verify(self, root):
+        """Check the WS-Security credentials of a request against the configured user.
+
+        Args:
+            root: parsed SOAP envelope root element.
+
+        Returns:
+            bool True if the UsernameToken digest is valid for cfg.user and cfg.password.
+        """
         return verify_wsse(root, self.cfg.user, self.cfg.password)
 
     def handle(self, data):
-        """Returns (http_status, xml_bytes)."""
+        """Handle one SOAP request and return the reply.
+
+        Args:
+            data: bytes of the request body.
+
+        Returns:
+            Tuple (http_status, xml_bytes): 200 with the operation response, or the fault status with a SOAP
+            fault envelope (not authorised, forbidden or unimplemented op, or an op-raised SimFault).
+
+        Raises:
+            Parse errors from p.parse on a malformed body propagate (only SimFault is caught).
+
+        Side effects: under the camera lock, counts the request, logs the op, counts authentication failures
+            (setting locked when cfg.lockout), records forbidden ops and runs the matching op_* handler,
+            which may move axes.
+        """
         with self.lock:
             self.requests_total += 1
             now = self.clock.now()
@@ -368,9 +701,25 @@ class SimCamera:
 
     @staticmethod
     def _envelope(inner):
+        """Wrap an XML fragment in a SOAP 1.2 envelope.
+
+        Args:
+            inner: str XML placed inside the Body.
+
+        Returns:
+            bytes of the complete UTF-8 envelope with XML declaration.
+        """
         return ('<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="%s"><s:Body>%s</s:Body></s:Envelope>' % (SOAP12, inner)).encode()
 
     def _fault(self, f):
+        """Serialise a SimFault as a SOAP fault envelope.
+
+        Args:
+            f: SimFault to render.
+
+        Returns:
+            bytes of the envelope with nested Subcode elements and the ter: namespace declared on the root.
+        """
         sub = ''
         for code in reversed(f.subcodes):
             sub = '<s:Subcode><s:Value>%s</s:Value>%s</s:Subcode>' % (code, sub)
@@ -378,6 +727,14 @@ class SimCamera:
             b'<s:Envelope ', ('<s:Envelope xmlns:ter="%s" ' % ERR).encode(), 1)
 
     def dead_reckoned(self, now):
+        """Return the dead-reckoned Position, which integrates commands instead of real motion.
+
+        Args:
+            now: float current time in seconds.
+
+        Returns:
+            Tuple (pan, tilt) of float Position values: settled totals plus any in-flight continuous run.
+        """
         out = []
         for i, axis in enumerate(('pan', 'tilt')):
             total = self.dr[i]
@@ -388,12 +745,31 @@ class SimCamera:
         return tuple(out)
 
     def _settle_runs(self, now):
+        """Fold the in-flight continuous runs into the dead-reckoned totals.
+
+        Args:
+            now: float current time in seconds.
+
+        Returns:
+            None.
+
+        Side effects: pops every entry of dr_runs and adds its integrated distance to dr.
+        """
         for i, axis in enumerate(('pan', 'tilt')):
             if axis in self.dr_runs:
                 start, velocity, end = self.dr_runs.pop(axis)
                 self.dr[i] += velocity * self.cfg.dr_gain[i] * max(0.0, min(now, end if end is not None else now) - start)
 
     def _vec(self, el, path):
+        """Read an x/y vector attribute pair from a child element.
+
+        Args:
+            el: XML element to search.
+            path: ElementTree path of the child holding x and y attributes.
+
+        Returns:
+            Tuple (x, y) of float (missing attributes read as 0), or None when the child is absent.
+        """
         v = el.find(path)
         if v is None:
             return None
@@ -401,6 +777,16 @@ class SimCamera:
 
     # ops
     def op_GetStatus(self, el, now):
+        """Answer GetStatus with the current Position and MoveStatus.
+
+        Args:
+            el: request body element (unused).
+            now: float current time in seconds.
+
+        Returns:
+            str GetStatusResponse XML. Position is true, dead-reckoned, or has a dead tilt per cfg; Zoom is
+            included only when cfg.zoom; MoveStatus is omitted ('missing'), UNKNOWN, or MOVING/IDLE ('real').
+        """
         ax, ay, z = self.state(now)
         c = self.cfg
         pos_p, pos_t = ax * c.pos_k[0], 0.0 if c.tilt_position_dead else ay * c.pos_k[1]
@@ -417,10 +803,29 @@ class SimCamera:
                     p.PTZ, p.TT, pos_p, pos_t, zoom, ms)
 
     def op_GetPresets(self, el, now):
+        """Answer GetPresets with the configured presets.
+
+        Args:
+            el: request body element (unused).
+            now: float current time in seconds (unused).
+
+        Returns:
+            str GetPresetsResponse XML listing each token in cfg.presets as "preset<token>".
+        """
         presets = ''.join('<tptz:Preset token="%s"><tt:Name>preset%s</tt:Name></tptz:Preset>' % (t, t) for t in self.cfg.presets)
         return '<tptz:GetPresetsResponse xmlns:tptz="%s" xmlns:tt="%s">%s</tptz:GetPresetsResponse>' % (p.PTZ, p.TT, presets)
 
     def op_GetNodes(self, el, now):
+        """Answer GetNodes with the supported PTZ spaces.
+
+        Args:
+            el: request body element (unused).
+            now: float current time in seconds (unused).
+
+        Returns:
+            str GetNodesResponse XML; the relative translation space is present only when cfg.relative_move
+            and the absolute zoom space only when cfg.zoom.
+        """
         c = self.cfg
         rel = ('<tt:RelativePanTiltTranslationSpace><tt:URI>%s</tt:URI></tt:RelativePanTiltTranslationSpace>' % p.GENERIC) if c.relative_move else ''
         z = ('<tt:AbsoluteZoomPositionSpace><tt:URI>http://www.onvif.org/ver10/tptz/ZoomSpaces/PositionGenericSpace</tt:URI></tt:AbsoluteZoomPositionSpace>') if c.zoom else ''
@@ -430,16 +835,61 @@ class SimCamera:
                 '</tt:SupportedPTZSpaces></tptz:PTZNode></tptz:GetNodesResponse>') % (p.PTZ, p.TT, z, rel)
 
     def op_GetProfiles(self, el, now):
+        """Answer GetProfiles with a single fixed profile.
+
+        Args:
+            el: request body element (unused).
+            now: float current time in seconds (unused).
+
+        Returns:
+            str GetProfilesResponse XML with profile token "profile_1".
+        """
         return '<trt:GetProfilesResponse xmlns:trt="%s"><trt:Profiles token="profile_1" fixed="true"/></trt:GetProfilesResponse>' % MEDIA
 
     def op_GetSnapshotUri(self, el, now):
+        """Answer GetSnapshotUri with the snapshot URL.
+
+        Args:
+            el: request body element (unused).
+            now: float current time in seconds (unused).
+
+        Returns:
+            str GetSnapshotUriResponse XML containing snapshot_url.
+        """
         return ('<trt:GetSnapshotUriResponse xmlns:trt="%s" xmlns:tt="%s"><trt:MediaUri><tt:Uri>%s</tt:Uri></trt:MediaUri></trt:GetSnapshotUriResponse>'
                 % (MEDIA, p.TT, self.snapshot_url))
 
     def _note_cmd(self, now, op):
+        """Record a motion command.
+
+        Args:
+            now: float time of the command in seconds.
+            op: str operation name.
+
+        Returns:
+            None.
+
+        Side effects: appends (now, op) to commands.
+        """
         self.commands.append((now, op))
 
     def op_RelativeMove(self, el, now):
+        """Handle RelativeMove by easing the axes by a noisy shift.
+
+        Args:
+            el: request body element holding Translation/PanTilt.
+            now: float current time in seconds.
+
+        Returns:
+            str RelativeMoveResponse XML.
+
+        Raises:
+            SimFault: ActionNotSupported if cfg.relative_move is False; InvalidArgVal if the translation is
+                missing, any component exceeds 1.0 in magnitude, or a nonzero one is below cfg.min_step.
+
+        Side effects: records the command, adds to the dead-reckoned totals and starts ease moves on pan
+            and/or tilt (pan also nudges tilt by cfg.pan_to_tilt_coupling when tilt is not commanded).
+        """
         c = self.cfg
         self._note_cmd(now, 'RelativeMove')
         if not c.relative_move:
@@ -465,6 +915,22 @@ class SimCamera:
         return '<tptz:RelativeMoveResponse xmlns:tptz="%s"/>' % p.PTZ
 
     def op_ContinuousMove(self, el, now):
+        """Handle ContinuousMove by starting open-ended runs on the axes.
+
+        Args:
+            el: request body element holding Velocity/PanTilt and an optional Timeout (ISO 8601 "PT<n>S").
+            now: float current time in seconds.
+
+        Returns:
+            str ContinuousMoveResponse XML.
+
+        Raises:
+            SimFault: InvalidArgVal for a missing velocity, a malformed Timeout or a velocity above 1.0.
+
+        Side effects: records the command, folds earlier dead-reckoned runs, starts continuous runs on pan
+            and tilt (rate scaled by cfg.cont_rate, inversion, latency and stop coast) and tracks them in
+            dr_runs.
+        """
         c = self.cfg
         self._note_cmd(now, 'ContinuousMove')
         v = self._vec(el, f'{{{p.PTZ}}}Velocity/{{{p.TT}}}PanTilt')
@@ -488,6 +954,18 @@ class SimCamera:
         return '<tptz:ContinuousMoveResponse xmlns:tptz="%s"/>' % p.PTZ
 
     def op_Stop(self, el, now):
+        """Handle Stop by halting pan and tilt.
+
+        Args:
+            el: request body element (unused).
+            now: float current time in seconds.
+
+        Returns:
+            str StopResponse XML.
+
+        Side effects: records the command, folds dead-reckoned runs and stops both axes (with
+            cfg.cont_stop_coast deceleration for continuous moves).
+        """
         self._note_cmd(now, 'Stop')
         self._settle_runs(now)
         self.pan.stop(now, self.cfg.cont_stop_coast)
@@ -495,6 +973,21 @@ class SimCamera:
         return '<tptz:StopResponse xmlns:tptz="%s"/>' % p.PTZ
 
     def op_GotoPreset(self, el, now):
+        """Handle GotoPreset by easing all axes to the home position.
+
+        Args:
+            el: request body element holding PresetToken.
+            now: float current time in seconds.
+
+        Returns:
+            str GotoPresetResponse XML.
+
+        Raises:
+            SimFault: NoToken if the token is not in cfg.presets.
+
+        Side effects: records the command and starts ease moves on pan, tilt and zoom toward home, with a
+            duration growing with the distance.
+        """
         self._note_cmd(now, 'GotoPreset')
         token = el.findtext(f'{{{p.PTZ}}}PresetToken')
         if token not in self.cfg.presets:
@@ -507,6 +1000,22 @@ class SimCamera:
         return '<tptz:GotoPresetResponse xmlns:tptz="%s"/>' % p.PTZ
 
     def op_AbsoluteMove(self, el, now):
+        """Handle AbsoluteMove by easing pan/tilt and/or zoom to a position.
+
+        Args:
+            el: request body element holding Position/PanTilt and/or Position/Zoom.
+            now: float current time in seconds.
+
+        Returns:
+            str AbsoluteMoveResponse XML.
+
+        Raises:
+            SimFault: InvalidArgVal if no position is given, zoom is requested on a camera without zoom, or
+                the zoom is outside [0, 1].
+
+        Side effects: records the command and starts ease moves; pan/tilt targets are Position divided by
+            cfg.pos_k, clamped to +-5, and the tilt target is kept when cfg.tilt_position_dead.
+        """
         c = self.cfg
         self._note_cmd(now, 'AbsoluteMove')
         pt = self._vec(el, f'{{{p.PTZ}}}Position/{{{p.TT}}}PanTilt')
@@ -531,10 +1040,28 @@ class SimCamera:
 
 
 class _Handler(BaseHTTPRequestHandler):
+    """HTTP request handler serving SOAP POSTs and the JPEG snapshot for a SimServer.
+    """
     def log_message(self, *args):
+        """Silence the default per-request logging.
+
+        Args:
+            *args: ignored.
+
+        Returns:
+            None.
+        """
         pass
 
     def do_POST(self):
+        """Answer a SOAP POST through the camera.
+
+        Returns:
+            None.
+
+        Side effects: reads the request body, calls the sim's handle() and writes the status, headers and
+            reply to the socket.
+        """
         data = self.rfile.read(int(self.headers.get('Content-Length', '0')))
         code, reply = self.server.sim.handle(data)
         self.send_response(code)
@@ -544,6 +1071,13 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(reply)
 
     def do_GET(self):
+        """Serve /snapshot.jpg as a JPEG and answer 404 for any other path.
+
+        Returns:
+            None.
+
+        Side effects: renders a frame for the snapshot and writes the response to the socket.
+        """
         if self.path.startswith('/snapshot.jpg'):
             body = self.server.sim.jpeg()
             self.send_response(200)
@@ -557,7 +1091,31 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class SimServer:
+    """Run a SimCamera behind a local HTTP server on 127.0.0.1.
+
+    Attributes:
+        sim: the SimCamera served.
+        httpd: the ThreadingHTTPServer.
+        thread: serving thread (None until start()).
+        port: int bound port.
+        onvif_url, snapshot_url: str endpoint URLs.
+
+    Args:
+        sim: SimCamera to serve.
+        port: int TCP port, 0 for a free one (default 0).
+    """
     def __init__(self, sim, port=0):
+        """Bind the server socket and publish the endpoint URLs.
+
+        Args:
+            sim: SimCamera to serve.
+            port: int TCP port, 0 for a free one (default 0).
+
+        Returns:
+            None.
+
+        Side effects: binds a listening socket and sets sim.snapshot_url.
+        """
         self.sim = sim
         self.httpd = ThreadingHTTPServer(('127.0.0.1', port), _Handler)
         self.httpd.daemon_threads = True
@@ -569,16 +1127,40 @@ class SimServer:
         sim.snapshot_url = self.snapshot_url
 
     def start(self):
+        """Start serving requests on a daemon thread.
+
+        Returns:
+            self, to allow chaining.
+
+        Side effects: starts a background thread.
+        """
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
         return self
 
     def stop(self):
+        """Stop serving and release the socket.
+
+        Returns:
+            None.
+
+        Side effects: shuts down the HTTP server and closes its socket.
+        """
         self.httpd.shutdown()
         self.httpd.server_close()
 
 
 def main():
+    """Run the simulator stand-alone with the real clock until interrupted.
+
+    Command-line options: --port (default 8080), --tilt-inverted, --zoom, --no-relative, --min-step.
+
+    Returns:
+        None.
+
+    Side effects: starts an HTTP server, prints the ONVIF and snapshot URLs and credentials, blocks until
+        Ctrl-C, then stops the server.
+    """
     ap = argparse.ArgumentParser(description='Simulated ONVIF PTZ camera (real clock).')
     ap.add_argument('--port', type=int, default=8080)
     ap.add_argument('--tilt-inverted', action='store_true')

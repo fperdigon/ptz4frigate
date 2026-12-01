@@ -38,42 +38,138 @@ for prefix, ns in [('s', SOAP), ('tt', TT), ('tptz', PTZ), ('wsse', WSSE), ('wsu
     ET.register_namespace(prefix, ns)
 
 def q(ns, name):
+    """Build an expanded XML name.
+
+    Args:
+        ns: str namespace URI.
+        name: str local element or attribute name.
+
+    Returns:
+        str name in Clark notation.
+    """
     return '{' + ns + '}' + name
 
 def local(tag):
+    """Extract the local part of an XML name.
+
+    Args:
+        tag: str expanded or unqualified XML name.
+
+    Returns:
+        str local name.
+    """
     return tag.rsplit('}', 1)[-1]
 
 class NsElement(ET.Element):
-    """Element that remembers the namespace declarations written on it in the source document."""
+    """Retain source namespace declarations on an XML element.
+
+    The nsdecls attribute holds a dict of prefix-to-URI declarations, or None. Construction accepts the inherited Element tag (str), attrib (dict), and extra keyword attributes.
+
+    Element that remembers the namespace declarations written on it in the source document.
+    """
     nsdecls = None
 
 
 class _NsTarget:
+    """Build XML elements that retain their namespace declarations.
+
+    builder is an ET.TreeBuilder; pending collects prefix and URI pairs for the next element.
+    """
     def __init__(self):
+        """Initialize namespace-aware parser state.
+
+        Returns:
+            None.
+
+        Side effects: Initialize builder and pending on this instance.
+        """
         self.builder = ET.TreeBuilder(element_factory=NsElement)
         self.pending = []
 
     def start_ns(self, prefix, uri):
+        """Queue a namespace declaration for the next element.
+
+        Args:
+            prefix: str or None namespace prefix; None denotes the default namespace.
+            uri: str namespace URI.
+
+        Returns:
+            None.
+
+        Side effects: Append to the pending declarations.
+        """
         self.pending.append((prefix or '', uri))
 
     def start(self, tag, attrib):
+        """Begin an element with its source namespace declarations.
+
+        Args:
+            tag: str expanded XML name.
+            attrib: dict[str, str] XML attributes.
+
+        Returns:
+            NsElement newly opened element.
+
+        Side effects: Advance the builder and clear pending declarations.
+        """
         element = self.builder.start(tag, attrib)
         element.nsdecls = dict(self.pending)
         self.pending = []
         return element
 
     def end(self, tag):
+        """Finish the current XML element.
+
+        Args:
+            tag: str expanded name of the closing element.
+
+        Returns:
+            NsElement completed element.
+
+        Side effects: Advance the builder.
+        """
         return self.builder.end(tag)
 
     def data(self, data):
+        """Append character data to the current XML element.
+
+        Args:
+            data: str parsed character data.
+
+        Returns:
+            None.
+
+        Side effects: Update the builder contents.
+        """
         self.builder.data(data)
 
     def close(self):
+        """Finish building the XML document.
+
+        Returns:
+            NsElement document root.
+
+        Side effects: Finalize the builder.
+        """
         return self.builder.close()
 
 
 def parse(data):
     # Reject DTD/entities, including UTF-16 encodings; ElementTree does not fetch URLs.
+    """Parse bounded XML while retaining namespace declarations.
+
+    Reject DTDs and entities even in UTF-16 input; ElementTree does not fetch URLs.
+
+    Args:
+        data: bytes XML document, at most 2,000,000 bytes.
+
+    Returns:
+        NsElement document root.
+
+    Raises:
+        ValueError: if the size limit is exceeded or DTD/entity declarations occur.
+        ET.ParseError: if the XML is malformed.
+    """
     if len(data) > 2_000_000 or b'<!DOCTYPE' in data.upper().replace(b'\x00', b'') or b'<!ENTITY' in data.upper().replace(b'\x00', b''):
         raise ValueError('Unsafe XML')
     parser = ET.XMLParser(target=_NsTarget())
@@ -86,6 +182,15 @@ PREFIXES = {SOAP: 's', SOAP11: 's', TT: 'tt', PTZ: 'tptz', WSSE: 'wsse', WSU: 'w
 
 
 def _escape(text, attribute=False):
+    """Escape XML text or attribute content.
+
+    Args:
+        text: str content to escape.
+        attribute: bool whether to escape quotes and attribute whitespace too.
+
+    Returns:
+        str escaped content.
+    """
     text = text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
     if attribute:
         text = text.replace('"', '&quot;').replace('\n', '&#10;').replace('\r', '&#13;').replace('\t', '&#9;')
@@ -93,17 +198,48 @@ def _escape(text, attribute=False):
 
 
 def _split(name):
+    """Separate an expanded XML name into namespace and local parts.
+
+    Args:
+        name: str Clark-notation or unqualified XML name.
+
+    Returns:
+        list[str] namespace and local name for expanded names, otherwise tuple[None, str].
+    """
     return name[1:].split('}', 1) if name.startswith('{') else (None, name)
 
 
 def _write(element, parent, out):
-    """Namespace-scope-preserving writer: original declarations stay where they were; missing ones
-    are declared on the element that needs them; nothing is declared twice."""
+    """Serialize an element while preserving namespace scope.
+
+    Namespace-scope-preserving writer: original declarations stay where they were; missing ones are declared on the element that needs them; nothing is declared twice.
+
+    Args:
+        element: ET.Element subtree to serialize.
+        parent: dict[str, str] namespace bindings inherited from the parent.
+        out: list[str] destination for serialized XML fragments.
+
+    Returns:
+        None.
+
+    Side effects: Append XML fragments to out.
+    """
     declared = dict(getattr(element, 'nsdecls', None) or {})
     scope = {**parent, **declared}
     new = {}
 
     def prefix_for(uri, attribute):
+        """Choose an in-scope prefix for a namespace URI.
+
+        Args:
+            uri: str namespace URI.
+            attribute: bool whether a nonempty prefix is required.
+
+        Returns:
+            str existing or newly allocated prefix.
+
+        Side effects: Update enclosing scope and new declaration mappings when needed.
+        """
         for prefix, bound in scope.items():
             if bound == uri and not (attribute and prefix == ''):
                 return prefix
@@ -116,6 +252,17 @@ def _write(element, parent, out):
         return prefix
 
     def qualified(name, attribute):
+        """Render an XML name using the current namespace scope.
+
+        Args:
+            name: str expanded or unqualified XML name.
+            attribute: bool whether the name belongs to an attribute.
+
+        Returns:
+            str qualified XML name.
+
+        Side effects: Update enclosing namespace mappings when a declaration or default reset is needed.
+        """
         uri, local_name = _split(name)
         if uri is None:
             if not attribute and scope.get(''):
@@ -144,23 +291,60 @@ def _write(element, parent, out):
 
 
 def soap(body, ns=SOAP):
+    """Wrap an operation in a SOAP envelope with an empty header.
+
+    Args:
+        body: ET.Element operation or fault to include.
+        ns: str SOAP envelope namespace URI.
+
+    Returns:
+        ET.Element envelope containing the supplied body element.
+    """
     root = ET.Element(q(ns, 'Envelope'))
     ET.SubElement(root, q(ns, 'Header'))
     ET.SubElement(root, q(ns, 'Body')).append(body)
     return root
 
 def serialize(root):
+    """Encode an XML tree as UTF-8 with an XML declaration.
+
+    Args:
+        root: ET.Element document root.
+
+    Returns:
+        bytes serialized XML preserving namespace scope.
+    """
     out = []
     _write(root, {'xml': XML_NS}, out)
     return ('<?xml version=\'1.0\' encoding=\'utf-8\'?>' + ''.join(out)).encode('utf-8')
 
 def content_type_for(ns):
-    """Content-Type matching what serialize() produces (always UTF-8) for the envelope version."""
+    """Select the UTF-8 media type for a SOAP envelope.
+
+    Content-Type matching what serialize() produces (always UTF-8) for the envelope version.
+
+    Args:
+        ns: str envelope namespace URI; SOAP selects SOAP 1.2, otherwise SOAP 1.1.
+
+    Returns:
+        str HTTP Content-Type matching serialize(), which always produces UTF-8.
+    """
     return 'application/soap+xml; charset=utf-8' if ns == SOAP else 'text/xml; charset=utf-8'
 
 
 def fault_envelope(ns, sender, text):
-    """A SOAP fault in the requested envelope version."""
+    """Build a fault envelope for the requested SOAP version.
+
+    A SOAP fault in the requested envelope version.
+
+    Args:
+        ns: str SOAP 1.1 or SOAP 1.2 envelope namespace URI.
+        sender: bool whether the client caused the fault.
+        text: str English fault reason.
+
+    Returns:
+        ET.Element SOAP envelope containing the fault.
+    """
     fault = ET.Element(q(ns, 'Fault'))
     if ns == SOAP11:
         ET.SubElement(fault, 'faultcode').text = 's:Client' if sender else 's:Server'
@@ -174,6 +358,18 @@ def fault_envelope(ns, sender, text):
 
 
 def sign(root, username, password):
+    """Replace SOAP security headers with a fresh password-digest token.
+
+    Args:
+        root: ET.Element SOAP envelope to sign.
+        username: str camera authentication username.
+        password: str camera authentication password.
+
+    Returns:
+        None.
+
+    Side effects: Mutate root, read the UTC clock, and obtain 24 random nonce bytes.
+    """
     ns = root.tag[1:].split('}')[0]
     header = root.find(q(ns, 'Header'))
     if header is None:
@@ -193,16 +389,41 @@ def sign(root, username, password):
     ET.SubElement(token, q(WSU, 'Created')).text = created
 
 class AuthError(Exception):
+    """Signal rejected or latched authentication.
+
+    Accept inherited Exception positional arguments as diagnostic values; args stores those values as a tuple.
+    """
     pass
 
 class UpstreamRejected(Exception):
+    """Signal a camera HTTP or SOAP rejection.
+
+    Accept inherited Exception positional arguments as diagnostic values; args stores those values as a tuple.
+    """
     pass
 
 class Busy(Exception):
+    """Signal expiration of the upstream gate wait.
+
+    Accept inherited Exception positional arguments as diagnostic values; args stores those values as a tuple.
+    """
     pass
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Prevent automatic redirection of camera requests.
+
+    Use the inherited HTTPRedirectHandler construction and handler state.
+    """
     def redirect_request(self, *args, **kwargs):
+        """Decline creation of a redirected HTTP request.
+
+        Args:
+            *args: tuple positional redirect callback arguments supplied by urllib.
+            **kwargs: dict keyword redirect callback arguments supplied by urllib.
+
+        Returns:
+            None, preventing automatic redirect handling.
+        """
         return None
 
 ONVIF_ERR = 'http://www.onvif.org/ver10/error'
@@ -211,15 +432,46 @@ AUTH_FAULTS = {(ONVIF_ERR, 'NotAuthorized'), (WSSE, 'FailedAuthentication'), (WS
 
 
 def fault_codes(root):
-    """(namespace URI, local name) of every SOAP fault Code/Subcode value, resolved with the QName's
-    in-scope prefixes (SOAP 1.2 Code/Value, nested Subcode/Value, SOAP 1.1 faultcode)."""
+    """Resolve all SOAP fault code names against their namespace scopes.
+
+    (namespace URI, local name) of every SOAP fault Code/Subcode value, resolved with the QName's in-scope prefixes (SOAP 1.2 Code/Value, nested Subcode/Value, SOAP 1.1 faultcode).
+
+    Args:
+        root: ET.Element SOAP document with retained namespace declarations.
+
+    Returns:
+        list[tuple[str | None, str]] namespace URI and local name for each fault code.
+    """
     found = []
 
     def resolve(text, scope):
+        """Record a fault QName resolved against the active namespace bindings.
+
+        Args:
+            text: str or None fault QName text.
+            scope: dict[str, str] in-scope prefix bindings.
+
+        Returns:
+            None.
+
+        Side effects: Append a namespace and local-name pair to the enclosing found list.
+        """
         prefix, _, name = (text or '').strip().rpartition(':')
         found.append((scope.get(prefix) if prefix else scope.get(''), name))
 
     def walk(element, scope, in_code):
+        """Collect fault codes from a subtree using its namespace scope.
+
+        Args:
+            element: ET.Element subtree to visit.
+            scope: dict[str, str] inherited namespace bindings.
+            in_code: bool whether traversal is inside a fault code.
+
+        Returns:
+            None.
+
+        Side effects: Update the enclosing fault state and collected codes.
+        """
         scope = {**scope, **(getattr(element, 'nsdecls', None) or {})}
         name = local(element.tag) if isinstance(element.tag, str) else ''
         in_code = in_code or (name in ('Code', 'Subcode', 'faultcode') and in_fault.get('on'))
@@ -238,8 +490,17 @@ def fault_codes(root):
 
 
 def auth_failure(code, data):
-    """True for HTTP 401/403 or a decoded SOAP fault carrying an authentication fault code. Free text
-    (preset names, reasons) never counts; an unparseable body is not an auth failure by itself."""
+    """Identify HTTP or SOAP authentication failures.
+
+    True for HTTP 401/403 or a decoded SOAP fault carrying an authentication fault code. Free text (preset names, reasons) never counts; an unparseable body is not an auth failure by itself.
+
+    Args:
+        code: int HTTP response status.
+        data: bytes response body.
+
+    Returns:
+        bool whether HTTP 401/403 or a recognized SOAP authentication code is present.
+    """
     if code in (401, 403):
         return True
     try:
@@ -249,15 +510,53 @@ def auth_failure(code, data):
 
 
 def number(value):
+    """Convert a value to a finite floating-point number.
+
+    Args:
+        value: str or numeric value convertible to float; units are preserved.
+
+    Returns:
+        float finite converted value.
+
+    Raises:
+        ValueError: if conversion fails or the result is not finite.
+        TypeError: if the value cannot be converted to float.
+        OverflowError: if numeric conversion overflows.
+    """
     value = float(value)
     if not math.isfinite(value):
         raise ValueError('Non-finite number')
     return value
 
 def validate_config(cfg):
+    """Validate and normalize the proxy configuration.
+
+    Args:
+        cfg: dict configuration in a supported schema version.
+
+    Returns:
+        dict normalized configuration.
+
+    Raises:
+        ValueError: if configuration fields or constraints are invalid.
+    """
     return schema.normalize(cfg)
 
 def translate(value, axis):
+    """Convert a signed FOV fraction into calibrated generic motion.
+
+    Args:
+        value: str or number signed FOV fraction, clamped to [-1, 1].
+        axis: dict current or legacy axis calibration.
+
+    Returns:
+        float signed generic displacement in [-1, 1], respecting deadband and inversion.
+
+    Raises:
+        ValueError: if the value or legacy calibration is invalid.
+        TypeError: if the value cannot be converted to float.
+        OverflowError: if numeric conversion overflows.
+    """
     if 'deadband_fov' in axis:
         return motion.actuate(number(value), axis)
     normalized = schema.migrate_v1({'calibration': {'pan': axis}})['calibration']['pan']
@@ -265,15 +564,41 @@ def translate(value, axis):
 
 
 class Gate:
-    """One upstream call at a time; a waiting Stop goes before every other waiting call."""
+    """Serialize upstream calls while giving waiting Stop calls priority.
+
+    cv protects busy and the urgent waiter count; construction takes no arguments.
+
+    One upstream call at a time; a waiting Stop goes before every other waiting call.
+    """
 
     def __init__(self):
+        """Initialize an idle upstream gate.
+
+        Returns:
+            None.
+
+        Side effects: Create a condition lock and initialize gate state.
+        """
         self.cv = threading.Condition()
         self.busy = False
         self.urgent = 0
 
     @contextlib.contextmanager
     def hold(self, urgent=False, timeout=None):
+        """Acquire exclusive upstream access with optional Stop priority.
+
+        Args:
+            urgent: bool whether this waiter takes priority over ordinary calls.
+            timeout: float or None maximum wait in seconds; None waits indefinitely.
+
+        Yields:
+            None while the caller owns exclusive upstream access.
+
+        Raises:
+            Busy: if the gate cannot be acquired within timeout.
+
+        Side effects: Wait on a condition, update gate state, and notify waiters when access is released.
+        """
         end = None if timeout is None else time.monotonic() + timeout
         with self.cv:
             if urgent:
@@ -303,7 +628,42 @@ STOP_ATTEMPTS = 3
 
 
 class Proxy:
+    """Bridge authenticated ONVIF requests through calibrated camera motion.
+
+    model holds normalized settings; zoom tracks the known absolute camera zoom or None. pulses and workers track motion workers, gate serializes upstream I/O, lock protects short state updates, and blocked records the authentication latch.
+
+    Args:
+        cfg: dict supported proxy configuration.
+        camera_url: str upstream camera SOAP endpoint URL.
+        public_url: str externally advertised proxy URL.
+        camera_user: str camera authentication username.
+        camera_password: str camera authentication password.
+        proxy_user: str accepted client username.
+        proxy_password: str accepted client password.
+        latch_path: str or Path or None persistent authentication-failure marker path.
+    """
     def __init__(self, cfg, camera_url, public_url, camera_user, camera_password, proxy_user, proxy_password, latch_path=None):
+        """Initialize camera transport, calibration, authentication, and motion state.
+
+        Args:
+            cfg: dict supported proxy configuration.
+            camera_url: str upstream camera SOAP endpoint URL.
+            public_url: str externally advertised proxy URL.
+            camera_user: str camera authentication username.
+            camera_password: str camera authentication password.
+            proxy_user: str accepted client username.
+            proxy_password: str accepted client password.
+            latch_path: str or Path or None persistent authentication-failure marker path.
+
+        Returns:
+            None.
+
+        Raises:
+            ValueError: if configuration validation fails.
+            OSError: if checking the latch path fails.
+
+        Side effects: Initialize instance state and locks, inspect the latch path, and construct an HTTP opener without environment proxies or redirects.
+        """
         self.model = validate_config(cfg)
         self.mode = self.model['relative_mode']
         self.cont = self.model.get('continuous') if self.mode == 'continuous' else None
@@ -331,7 +691,13 @@ class Proxy:
 
     # ------------------------------------------------------------------ zoom-dependent model
     def bracket(self):
-        """(lo, hi, t) zoom levels around the current zoom, or None to use the base tables."""
+        """Locate calibration levels around the current zoom.
+
+        (lo, hi, t) zoom levels around the current zoom, or None to use the base tables.
+
+        Returns:
+            tuple[dict, dict, float] lower level, upper level, and dimensionless interpolation fraction, or None to use base tables.
+        """
         levels, zoom = self.zoom_levels, self.zoom
         if not levels or zoom is None:
             return None
@@ -344,7 +710,22 @@ class Proxy:
                 return lo, hi, (zoom-lo['zoom'])/(hi['zoom']-lo['zoom'])
 
     def translate_axis(self, value, axis):
-        """Translate one FOV value with the pan/tilt table for the current zoom (interpolating the outputs)."""
+        """Translate a FOV offset using zoom-interpolated axis calibration.
+
+        Translate one FOV value with the pan/tilt table for the current zoom (interpolating the outputs).
+
+        Args:
+            value: str or number signed FOV fraction, clamped to [-1, 1].
+            axis: str calibration axis, either pan or tilt.
+
+        Returns:
+            float signed generic displacement in [-1, 1].
+
+        Raises:
+            ValueError: if value is invalid or non-finite.
+            TypeError: if value cannot be converted to float.
+            OverflowError: if numeric conversion overflows.
+        """
         b = self.bracket()
         if b is None:
             return motion.actuate(number(value), self.model['calibration'][axis])
@@ -353,6 +734,14 @@ class Proxy:
         return a + (c-a)*t
 
     def deadband(self, axis):
+        """Interpolate the FOV deadband at the current zoom.
+
+        Args:
+            axis: str calibration axis, either pan or tilt.
+
+        Returns:
+            float deadband magnitude in FOV fractions; base calibration applies when zoom is unknown.
+        """
         b = self.bracket()
         if b is None:
             return self.model['calibration'][axis]['deadband_fov']
@@ -360,8 +749,17 @@ class Proxy:
         return lo[axis]['deadband_fov'] + (hi[axis]['deadband_fov']-lo[axis]['deadband_fov'])*t
 
     def continuous_value(self, axis, key):
-        """fov_per_second / offset_s for the current zoom. Magnitudes only (the direction is the axis
-        invert flag, identical at every zoom level), so interpolation can never cross zero."""
+        """Interpolate a continuous-motion parameter at the current zoom.
+
+        fov_per_second / offset_s for the current zoom. Magnitudes only (the direction is the axis invert flag, identical at every zoom level), so interpolation can never cross zero.
+
+        Args:
+            axis: str axis, either pan or tilt.
+            key: str parameter, fov_per_second or offset_s.
+
+        Returns:
+            float parameter in FOV fractions per second or seconds, respectively; missing zoom overrides use the base value.
+        """
         base = self.cont[axis][key]
         b = self.bracket()
         if b is None:
@@ -371,8 +769,21 @@ class Proxy:
         return a + (c - a) * t
 
     def plan_pulse(self, fov):
-        """[(axis, signed velocity, seconds)] sorted by duration; empty when nothing is worth moving.
-        seconds = abs(fov) / fov_per_second + offset_s, bounded by max_pulse_s."""
+        """Plan bounded continuous pulses for signed FOV offsets.
+
+        [(axis, signed velocity, seconds)] sorted by duration; empty when nothing is worth moving. seconds = abs(fov) / fov_per_second + offset_s, bounded by max_pulse_s.
+
+        Args:
+            fov: iterable of two numeric pan and tilt offsets in FOV fractions, clamped to [-1, 1].
+
+        Returns:
+            list[tuple[str, float, float]] axis, signed native velocity, and duration in seconds, sorted by duration; empty for deadband or subminimum motion.
+
+        Raises:
+            ValueError: if an offset is invalid or non-finite.
+            TypeError: if an offset cannot be converted to float.
+            OverflowError: if numeric conversion overflows.
+        """
         cont, axes = self.cont, []
         for axis, value in zip(('pan', 'tilt'), fov):
             value = max(-1., min(1., number(value)))
@@ -388,14 +799,35 @@ class Proxy:
 
     # ------------------------------------------------------------------ continuous pulses
     def cancel_pulse(self, profile):
+        """Signal cancellation of the registered profile pulse.
+
+        Args:
+            profile: str ONVIF profile token.
+
+        Returns:
+            None.
+
+        Side effects: Acquire the state lock and set the pulse cancellation event if present.
+        """
         with self.lock:
             pulse = self.pulses.get(profile)
         if pulse:
             pulse.cancel.set()
 
     def start_pulse(self, profile, axes):
-        """Register a pulse and spawn its worker. The previous pulse keeps responsibility for stopping the
-        camera until this pulse's first ContinuousMove succeeds."""
+        """Register and launch a replacement motion pulse.
+
+        Register a pulse and spawn its worker. The previous pulse keeps responsibility for stopping the camera until this pulse's first ContinuousMove succeeds.
+
+        Args:
+            profile: str ONVIF profile token.
+            axes: nonempty list[tuple[str, float, float]] axis, signed native velocity, and seconds, sorted by duration.
+
+        Returns:
+            None.
+
+        Side effects: Acquire the state lock, register pulse and worker state, mark the profile moving, and spawn a background worker.
+        """
         with self.lock:
             prev = self.pulses.get(profile)
             pulse = SimpleNamespace(cancel=threading.Event(), done=threading.Event(), replaces=prev, active=False)
@@ -405,10 +837,42 @@ class Proxy:
         self.spawn(lambda: self.run_pulse(pulse, profile, axes))
 
     def is_current(self, pulse, profile):
+        """Check whether a pulse still owns its profile.
+
+        Args:
+            pulse: SimpleNamespace worker state with cancellation and completion events.
+            profile: str ONVIF profile token.
+
+        Returns:
+            bool whether the profile maps to this exact pulse object.
+        """
         return self.pulses.get(profile) is pulse
 
     def pulse_call(self, pulse, profile, body, urgent=False):
-        """One upstream call of a pulse. False when the pulse was superseded before it was sent."""
+        """Send an uncancelled pulse operation through the upstream gate.
+
+        One upstream call of a pulse. False when the pulse was superseded before it was sent.
+
+        Args:
+            pulse: SimpleNamespace worker state with cancellation and completion events.
+            profile: str ONVIF profile token.
+            body: ET.Element PTZ operation to send.
+            urgent: bool whether to prioritize gate access.
+
+        Returns:
+            bool True after acceptance, or False if cancelled before sending.
+
+        Raises:
+            Busy: if upstream access times out.
+            AuthError: if camera authentication fails or is latched.
+            UpstreamRejected: if the camera returns a non-200 status or SOAP fault.
+            ValueError: if the reply is unsafe XML.
+            ET.ParseError: if the reply is malformed XML.
+            urllib.error.URLError: if upstream transport fails.
+            OSError: if socket or latch-file I/O fails.
+
+        Side effects: Wait for the gate, contact the camera, log the outcome, and possibly persist the authentication latch.
+        """
         with self.gate.hold(urgent, REQUEST_BUDGET_S):
             if pulse.cancel.is_set():
                 return False
@@ -431,9 +895,28 @@ class Proxy:
 
     @staticmethod
     def mode_action(op):
+        """Format the quoted SOAP action for a PTZ operation.
+
+        Args:
+            op: str PTZ operation local name.
+
+        Returns:
+            str quoted PTZ namespace and operation URI.
+        """
         return '"%s/%s"' % (PTZ, op)
 
     def pulse_body(self, op, profile, velocities=None, timeout_s=None):
+        """Build a bounded continuous move or pan/tilt Stop operation.
+
+        Args:
+            op: str operation name; ContinuousMove selects velocity construction, otherwise Stop fields.
+            profile: str ONVIF profile token.
+            velocities: dict[str, float] or None signed native pan and tilt velocities; required for ContinuousMove.
+            timeout_s: float or None motion duration in seconds; required for ContinuousMove.
+
+        Returns:
+            ET.Element operation with a camera timeout grace period for moves and zoom disabled for Stop.
+        """
         body = ET.Element(q(PTZ, op))
         ET.SubElement(body, q(PTZ, 'ProfileToken')).text = profile
         if op == 'ContinuousMove':
@@ -447,8 +930,23 @@ class Proxy:
         return body
 
     def final_stop(self, pulse, profile, settle):
-        """Stop with bounded recovery. Only a confirmed Stop starts the settle period; a Stop that cannot
-        be delivered leaves the status MOVING until the camera-side Timeout has certainly expired."""
+        """Stop a pulse with bounded recovery attempts.
+
+        Stop with bounded recovery. Only a confirmed Stop starts the settle period; a Stop that cannot be delivered leaves the status MOVING until the camera-side Timeout has certainly expired.
+
+        Args:
+            pulse: SimpleNamespace worker state with cancellation and completion events.
+            profile: str ONVIF profile token.
+            settle: bool whether confirmed Stop starts the configured settle interval.
+
+        Returns:
+            bool True for confirmed Stop, False for cancellation or exhausted recovery.
+
+        Raises:
+            AuthError: if upstream authentication fails or is latched.
+
+        Side effects: Contact the camera, acquire locks, wait between retries, log failures, and update movement deadlines.
+        """
         for attempt in range(STOP_ATTEMPTS):
             try:
                 if not self.pulse_call(pulse, profile, self.pulse_body('Stop', profile), urgent=True):
@@ -469,8 +967,20 @@ class Proxy:
         return False
 
     def run_pulse(self, pulse, profile, axes):
-        """Worker: ContinuousMove, stop the shorter axis early, Stop at the end. A superseded pulse sends
-        nothing more; its replacement (or the client command that cancelled it) owns the camera."""
+        """Execute staged continuous motion and release the completed worker.
+
+        Worker: ContinuousMove, stop the shorter axis early, Stop at the end. A superseded pulse sends nothing more; its replacement (or the client command that cancelled it) owns the camera.
+
+        Args:
+            pulse: SimpleNamespace worker state with cancellation and completion events.
+            profile: str ONVIF profile token.
+            axes: nonempty list[tuple[str, float, float]] axis, signed native velocity, and seconds, sorted by duration.
+
+        Returns:
+            None.
+
+        Side effects: Send camera commands, wait for durations or cancellation, log failures, mutate pulse and proxy state under locks, and signal completion.
+        """
         pulse.camera_timeout = axes[-1][2] + CAMERA_TIMEOUT_GRACE_S
         responsible = False
         try:
@@ -533,13 +1043,39 @@ class Proxy:
             pulse.done.set()
 
     def idle(self, timeout=5):
-        """Wait until every pulse worker has finished (tests, shutdown)."""
+        """Wait for the currently registered pulse workers to finish.
+
+        Wait until every pulse worker has finished (tests, shutdown).
+
+        Args:
+            timeout: float maximum wait per worker in seconds.
+
+        Returns:
+            bool True if every captured worker finishes, False at the first timeout.
+
+        Side effects: Acquire the state lock and wait on worker completion events.
+        """
         with self.lock:
             pending = list(self.workers)
         return all(e.wait(timeout) for e in pending)
 
     # ------------------------------------------------------------------ requests
     def authenticate(self, root):
+        """Validate a fresh client UsernameToken and reject replay.
+
+        Require a timestamp within 300 seconds, at least 16 nonce bytes, and fewer than 10,000 retained nonces.
+
+        Args:
+            root: ET.Element SOAP envelope containing exactly one digest UsernameToken.
+
+        Returns:
+            None.
+
+        Raises:
+            AuthError: if credentials, token structure, freshness, nonce, or replay limits are invalid.
+
+        Side effects: Read the wall clock, expire cached nonces, and record the accepted nonce.
+        """
         ns = root.tag[1:].split('}')[0]
         tokens = root.findall(f'./{{{ns}}}Header/{{{WSSE}}}Security/{{{WSSE}}}UsernameToken')
         try:
@@ -566,7 +1102,17 @@ class Proxy:
             raise AuthError('Invalid UsernameToken') from None
 
     def requested_zoom(self, op, request):
-        """Zoom position a successful AbsoluteMove will leave the camera at, if the request names one."""
+        """Extract a valid absolute zoom target from a move request.
+
+        Zoom position a successful AbsoluteMove will leave the camera at, if the request names one.
+
+        Args:
+            op: str ONVIF operation local name.
+            request: ET.Element operation body.
+
+        Returns:
+            float requested camera-native absolute zoom position, or None for other operations, absent zoom, or invalid values.
+        """
         try:
             if op == 'AbsoluteMove':
                 z = request.find(f'{{{PTZ}}}Position/{{{TT}}}Zoom')
@@ -576,7 +1122,21 @@ class Proxy:
         return None
 
     def zoom_effect(self, op, request, result, requested):
-        """Keep self.zoom truthful: record what a response proves, forget what a command made unknown."""
+        """Update zoom knowledge from an accepted operation.
+
+        Keep self.zoom truthful: record what a response proves, forget what a command made unknown.
+
+        Args:
+            op: str ONVIF operation local name.
+            request: ET.Element accepted operation body.
+            result: ET.Element response envelope.
+            requested: float or None requested absolute zoom in camera-native units.
+
+        Returns:
+            None.
+
+        Side effects: Update zoom and zoom_reported on the proxy.
+        """
         if op == 'GetStatus':
             for pos in result.iter(q(TT, 'Position')):
                 z = pos.find(q(TT, 'Zoom'))
@@ -599,8 +1159,23 @@ class Proxy:
             self.zoom = None
 
     def refresh_zoom(self, ns, profile, deadline):
-        """Re-read the zoom position when it is unknown and the camera is not mid-move; failure keeps the
-        base tables (the documented behaviour for an unknown zoom)."""
+        """Refresh unknown zoom while the camera is stationary.
+
+        Re-read the zoom position when it is unknown and the camera is not mid-move; failure keeps the base tables (the documented behaviour for an unknown zoom).
+
+        Args:
+            ns: str SOAP envelope namespace URI.
+            profile: str ONVIF profile token.
+            deadline: float absolute time budget endpoint in monotonic seconds.
+
+        Returns:
+            None.
+
+        Raises:
+            AuthError: if camera authentication fails or is latched.
+
+        Side effects: Acquire locks and the gate, query camera status, update zoom state, log nonauthentication failures, and possibly persist the authentication latch.
+        """
         with self.lock:
             if not self.zoom_levels or self.zoom is not None or not self.zoom_reported or self.now() < self.moving_until.get(profile, 0):
                 return
@@ -621,6 +1196,18 @@ class Proxy:
             logging.error('zoom refresh failed: %s', type(exc).__name__)
 
     def rewrite_response(self, root, op, profile):
+        """Advertise proxy endpoints, FOV capabilities, and emulated motion status.
+
+        Args:
+            root: ET.Element camera response to rewrite.
+            op: str ONVIF operation local name.
+            profile: str ONVIF profile token.
+
+        Returns:
+            ET.Element the same mutated response root.
+
+        Side effects: Mutate response XML, learn the camera velocity space, and read movement state under the lock when emulating status.
+        """
         if op in ('GetNodes', 'GetNode', 'GetConfigurationOptions'):
             for uri in root.iter(q(TT, 'ContinuousPanTiltVelocitySpace')):
                 found = uri.findtext(q(TT, 'URI'))
@@ -693,8 +1280,26 @@ class Proxy:
         return root
 
     def upstream(self, root, action=None, signed=True, deadline=None):
-        """Send one SOAP request to the camera (caller holds the gate); latch on auth failure. The request
-        is always serialised as UTF-8 and the Content-Type is derived from those bytes, never copied."""
+        """Send one camera SOAP request and latch authentication failures.
+
+        Send one SOAP request to the camera (caller holds the gate); latch on auth failure. The request is always serialised as UTF-8 and the Content-Type is derived from those bytes, never copied.
+
+        Args:
+            root: ET.Element request envelope; caller must hold the upstream gate.
+            action: str or None SOAP action URI, optionally quoted.
+            signed: bool whether to replace security headers with camera credentials.
+            deadline: float or None absolute monotonic deadline in seconds.
+
+        Returns:
+            tuple[int, bytes, None] HTTP status, bounded response body, and unused placeholder.
+
+        Raises:
+            AuthError: if HTTP or SOAP indicates authentication failure.
+            urllib.error.URLError: if transport fails.
+            OSError: if socket or latch-file I/O fails.
+
+        Side effects: Mutate addressing and security XML, perform camera HTTP I/O, and set and optionally persist the authentication latch.
+        """
         for e in root.iter():
             if local(e.tag) == 'To' and 'addressing' in e.tag:
                 e.text = self.camera_url
@@ -722,7 +1327,29 @@ class Proxy:
         return code, reply, None
 
     def send_stop(self, ns, profile, deadline):
-        """Client-visible Stop used when a replacement command has nothing to move (empty plan)."""
+        """Stop pan/tilt motion for an empty replacement command.
+
+        Client-visible Stop used when a replacement command has nothing to move (empty plan).
+
+        Args:
+            ns: str SOAP envelope namespace URI.
+            profile: str ONVIF profile token.
+            deadline: float absolute time budget endpoint in monotonic seconds.
+
+        Returns:
+            None.
+
+        Raises:
+            Busy: if upstream access times out.
+            AuthError: if camera authentication fails or is latched.
+            UpstreamRejected: if the camera returns a non-200 status or SOAP fault.
+            ValueError: if the reply is unsafe XML.
+            ET.ParseError: if the reply is malformed XML.
+            urllib.error.URLError: if upstream transport fails.
+            OSError: if socket or latch-file I/O fails.
+
+        Side effects: Wait for priority gate access, contact the camera, cancel its pulse after acceptance, update settling state under locks, and possibly persist the authentication latch.
+        """
         body = ET.Element(q(PTZ, 'Stop'))
         ET.SubElement(body, q(PTZ, 'ProfileToken')).text = profile
         ET.SubElement(body, q(PTZ, 'PanTilt')).text = 'true'
@@ -738,8 +1365,32 @@ class Proxy:
             self.moving_until[profile] = self.now() + self.status_cfg['base_seconds']
 
     def handle(self, data, content_type=None, action=None, meta=None):
-        """Handle one client SOAP request. `content_type` is accepted for compatibility but never forwarded;
-        `meta['ns']` reports the request's SOAP version so a failure can be answered in kind."""
+        """Authenticate and dispatch a client SOAP request.
+
+        Handle one client SOAP request. `content_type` is accepted for compatibility but never forwarded; `meta['ns']` reports the request's SOAP version so a failure can be answered in kind.
+
+        Args:
+            data: bytes SOAP request, at most 2,000,000 bytes.
+            content_type: str or None incoming media type, accepted only for compatibility and never forwarded.
+            action: str or None incoming SOAPAction header.
+            meta: dict or None output metadata; ns records the request SOAP version for matching fault responses.
+
+        Returns:
+            tuple[int, str, bytes] HTTP status, UTF-8 response Content-Type, and serialized SOAP reply.
+
+        Raises:
+            Busy: if upstream access times out.
+            AuthError: if camera authentication fails or is latched.
+            UpstreamRejected: if the camera returns a non-200 status or SOAP fault.
+            ValueError: if the reply is unsafe XML.
+            ET.ParseError: if the reply is malformed XML.
+            urllib.error.URLError: if upstream transport fails.
+            OSError: if socket or latch-file I/O fails.
+            TypeError: if a numeric motion component cannot be converted.
+            OverflowError: if numeric conversion overflows.
+
+        Side effects: Update meta and authentication/motion state, acquire locks, contact the camera, start or cancel workers, log PTZ outcomes, and possibly persist the authentication latch.
+        """
         deadline = time.monotonic() + REQUEST_BUDGET_S
         meta = {} if meta is None else meta
         root = parse(data)
@@ -840,14 +1491,57 @@ class Proxy:
                 logging.info(json.dumps(event, separators=(',', ':')))
 
     def empty_move(self, ns, profile, deadline, event):
-        """RelativeMove with nothing to move: answered locally, status untouched (IDLE unless something else
-        moves); it still replaces a running continuous pulse."""
+        """Acknowledge an empty relative move locally.
+
+        RelativeMove with nothing to move: answered locally, status untouched (IDLE unless something else moves); it still replaces a running continuous pulse.
+
+        Args:
+            ns: str SOAP envelope namespace URI.
+            profile: str ONVIF profile token.
+            deadline: float absolute time budget endpoint in monotonic seconds.
+            event: dict structured request log fields to update.
+
+        Returns:
+            tuple[int, str, bytes] success status, UTF-8 Content-Type, and empty RelativeMoveResponse.
+
+        Raises:
+            Busy: if upstream access times out.
+            AuthError: if camera authentication fails or is latched.
+            UpstreamRejected: if the camera returns a non-200 status or SOAP fault.
+            ValueError: if the reply is unsafe XML.
+            ET.ParseError: if the reply is malformed XML.
+            urllib.error.URLError: if upstream transport fails.
+            OSError: if socket or latch-file I/O fails.
+
+        Side effects: Mark event as empty and, in continuous mode, stop an active pulse through camera I/O and state updates.
+        """
         if self.mode == 'continuous':
             self.send_stop_if_moving(ns, profile, deadline)
         event.update(empty=True)
         return 200, content_type_for(ns), serialize(soap(ET.Element(q(PTZ, 'RelativeMoveResponse')), ns))
 
     def send_stop_if_moving(self, ns, profile, deadline):
+        """Stop the profile only when it has an uncancelled pulse.
+
+        Args:
+            ns: str SOAP envelope namespace URI.
+            profile: str ONVIF profile token.
+            deadline: float absolute time budget endpoint in monotonic seconds.
+
+        Returns:
+            None.
+
+        Raises:
+            Busy: if upstream access times out.
+            AuthError: if camera authentication fails or is latched.
+            UpstreamRejected: if the camera returns a non-200 status or SOAP fault.
+            ValueError: if the reply is unsafe XML.
+            ET.ParseError: if the reply is malformed XML.
+            urllib.error.URLError: if upstream transport fails.
+            OSError: if socket or latch-file I/O fails.
+
+        Side effects: Inspect pulse state under the lock and optionally send Stop, cancel the pulse, and update settling state.
+        """
         with self.lock:
             pulse = self.pulses.get(profile)
         if pulse is not None and not pulse.cancel.is_set():
@@ -862,12 +1556,41 @@ STATUS_TEXT = {401: 'Authentication rejected; inspect proxy state before retryin
 
 
 class Handler(BaseHTTPRequestHandler):
+    """Serve SOAP requests and camera-independent liveness checks.
+
+    Inherit BaseHTTPRequestHandler construction: request is the client socket, client_address is its address tuple, and server supplies proxy. timeout limits connection operations to 15 seconds; rfile and wfile carry HTTP data.
+    """
     timeout = 15  # applied to the connection in setup(), i.e. before the request line is parsed
 
     def log_message(self, *args):
+        """Suppress HTTP request logging to protect sensitive request data.
+
+        Never log URLs, SOAP bodies, tokens, or upstream fault text.
+
+        Args:
+            *args: tuple logging format and values supplied by BaseHTTPRequestHandler.
+
+        Returns:
+            None.
+        """
         pass  # Never log URLs, SOAP bodies, tokens, or upstream fault text.
 
     def read_body(self, length, deadline):
+        """Read the declared request body within its time budget.
+
+        Args:
+            length: int remaining request body length in bytes.
+            deadline: float absolute monotonic deadline in seconds.
+
+        Returns:
+            bytes complete body; empty when length is nonpositive.
+
+        Raises:
+            ValueError: if the deadline expires or the body is truncated.
+            OSError: if reading the connection fails or times out.
+
+        Side effects: Read from the client connection and consult the monotonic clock.
+        """
         chunks = []
         while length > 0:
             if time.monotonic() > deadline:
@@ -880,6 +1603,16 @@ class Handler(BaseHTTPRequestHandler):
         return b''.join(chunks)
 
     def do_POST(self):
+        """Serve a SOAP POST and translate failures into version-matched faults.
+
+        Returns:
+            None.
+
+        Raises:
+            OSError: if writing the HTTP response fails.
+
+        Side effects: Read client data, invoke proxy processing and its camera/state effects, log failure types, and write an HTTP response.
+        """
         meta = {}
         try:
             length = int(self.headers.get('Content-Length', '0'))
@@ -901,20 +1634,70 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         # Liveness only, never contacts camera.
+        """Report liveness without contacting the camera.
+
+        Returns:
+            None.
+
+        Raises:
+            OSError: if writing the HTTP response fails.
+
+        Side effects: Write HTTP 200 and OK only for /healthz with an unblocked proxy; otherwise write HTTP 503 and Unavailable.
+        """
         code = 200 if self.path == '/healthz' and not self.server.proxy.blocked else 503
         self.send_response(code); self.end_headers(); self.wfile.write(b'OK' if code == 200 else b'Unavailable')
 
 
 class BoundedServer(ThreadingHTTPServer):
-    """ThreadingHTTPServer with a hard cap on concurrent connections; the rest get an immediate 503."""
+    """Cap concurrent HTTP connections and immediately reject excess clients.
+
+    slots is the bounded semaphore controlling admission; daemon_threads enables daemon request workers.
+
+    ThreadingHTTPServer with a hard cap on concurrent connections; the rest get an immediate 503.
+
+    Args:
+        address: tuple[str, int] bind host and TCP port.
+        handler: BaseHTTPRequestHandler subclass for accepted connections.
+        max_clients: int or None simultaneous connection limit; None or zero uses the class default of 32.
+    """
     daemon_threads = True
     max_clients = 32
 
     def __init__(self, address, handler, max_clients=None):
+        """Bind an HTTP server with a bounded connection pool.
+
+        Args:
+            address: tuple[str, int] bind host and TCP port.
+            handler: BaseHTTPRequestHandler subclass for accepted connections.
+            max_clients: int or None simultaneous connection limit; None or zero uses the class default of 32.
+
+        Returns:
+            None.
+
+        Raises:
+            ValueError: if the semaphore limit is negative.
+            OSError: if socket binding or activation fails.
+
+        Side effects: Create the semaphore and bind and activate the listening socket.
+        """
         self.slots = threading.BoundedSemaphore(max_clients or self.max_clients)
         super().__init__(address, handler)
 
     def process_request(self, request, client_address):
+        """Dispatch an admitted connection or immediately send HTTP 503.
+
+        Args:
+            request: socket.socket accepted client connection.
+            client_address: tuple[str, int] client host and TCP port.
+
+        Returns:
+            None.
+
+        Raises:
+            RuntimeError: if starting a request thread fails.
+
+        Side effects: Acquire a semaphore slot without waiting, start a request thread, or write a rejection and close the connection.
+        """
         if not self.slots.acquire(blocking=False):
             try:
                 request.sendall(b'HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
@@ -925,6 +1708,17 @@ class BoundedServer(ThreadingHTTPServer):
         super().process_request(request, client_address)
 
     def process_request_thread(self, request, client_address):
+        """Handle one admitted connection and release its capacity slot.
+
+        Args:
+            request: socket.socket accepted client connection.
+            client_address: tuple[str, int] client host and TCP port.
+
+        Returns:
+            None.
+
+        Side effects: Process client I/O, close the connection, and release the semaphore slot even on failure.
+        """
         try:
             super().process_request_thread(request, client_address)
         finally:
@@ -932,6 +1726,18 @@ class BoundedServer(ThreadingHTTPServer):
 
 
 def main():
+    """Start the proxy HTTP service using environment configuration.
+
+    Returns:
+        None.
+
+    Raises:
+        KeyError: if a required environment variable is missing.
+        ValueError: if JSON, configuration, or port values are invalid.
+        OSError: if configuration or latch access, socket binding, or server I/O fails.
+
+    Side effects: Configure logging, read environment and configuration files, inspect the latch, bind the server, log startup, and serve requests indefinitely.
+    """
     logging.basicConfig(level=logging.INFO, format='%(message)s')
     cfg = json.loads(Path(os.environ.get('CONFIG_FILE', '/app/config.json')).read_text())
     server = BoundedServer(('0.0.0.0', int(os.environ.get('PORT', '8899'))), Handler)
